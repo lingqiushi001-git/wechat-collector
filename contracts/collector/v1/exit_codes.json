@@ -1,0 +1,8 @@
+{
+  "0": ["ok", "no_change"],
+  "10": ["auth_required"],
+  "20": ["rate_limited"],
+  "30": ["blocked"],
+  "40": ["partial"],
+  "50": ["invalid"]
+}

@@ -1,0 +1,13 @@
+{
+  "name": "wechat-collector",
+  "displayName": "微信公众号采集器",
+  "version": "0.1.0",
+  "description": "通过 RSS 或 Atom 订阅归档微信公众号文章，并管理 Markdown 台账。",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/lingqiushi001-git/wechat-collector",
+  "suggestedPrompts": [
+    "帮我设置归档目录和第一个公众号订阅。",
+    "预演同步，列出将归档的文章和文件。",
+    "检查当前归档状态和订阅源的同步进度。"
+  ]
+}

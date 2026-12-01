@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "collector/v1",
+  "type": "object",
+  "required": ["schema_version", "run_id", "platform", "status", "ok", "code", "message", "profile", "metrics", "artifacts", "warnings", "errors", "next", "duration_ms"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": "collector/v1"},
+    "run_id": {"type": "string", "minLength": 1},
+    "platform": {"const": "wechat"},
+    "status": {"enum": ["ok", "no_change", "auth_required", "rate_limited", "blocked", "partial", "invalid"]},
+    "ok": {"type": "boolean"},
+    "code": {"type": "string", "minLength": 1},
+    "message": {"type": "string"},
+    "profile": {"type": "string", "minLength": 1},
+    "metrics": {"type": "object"},
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["type", "path"],
+        "properties": {
+          "type": {"type": "string", "minLength": 1},
+          "path": {"type": "string", "minLength": 1},
+          "planned": {"type": "boolean"}
+        }
+      }
+    },
+    "warnings": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}},
+    "errors": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}},
+    "next": {
+      "type": ["object", "null"],
+      "properties": {
+        "action": {"type": "string"},
+        "retry_after_seconds": {"type": "integer", "minimum": 0}
+      }
+    },
+    "duration_ms": {"type": "integer", "minimum": 0}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"enum": ["ok", "no_change"]}}},
+      "then": {"properties": {"ok": {"const": true}}},
+      "else": {"properties": {"ok": {"const": false}}}
+    }
+  ],
+  "$defs": {
+    "diagnostic": {
+      "type": "object",
+      "required": ["code", "message"],
+      "properties": {
+        "code": {"type": "string", "minLength": 1},
+        "message": {"type": "string"}
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.lic
+config.yaml
+config.json
+logs/
+*.png
+dist/
+build/
+*.egg-info/

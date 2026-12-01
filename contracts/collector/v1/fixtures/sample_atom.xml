@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://example.test/">
+  <id>https://example.test/atom</id>
+  <title>Atom 示例账号</title>
+  <updated>2026-11-29T10:00:00Z</updated>
+  <author><name>示例编辑</name></author>
+  <entry>
+    <id>urn:example:entry-one</id><title>Atom 完整文章</title>
+    <link rel="self" href="atom/one"/><link rel="alternate" href="atom-article"/>
+    <published>2026-11-29T08:30:00Z</published><updated>2026-11-29T10:00:00Z</updated>
+    <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Atom 正文。</p></div></content>
+  </entry>
+  <entry>
+    <id>urn:example:entry-two</id><title>Atom 摘要</title>
+    <link href="atom-summary"/><updated>2026-11-27T20:50:00-05:00</updated>
+    <summary type="html">&lt;p&gt;只有 Atom 摘要。&lt;/p&gt;</summary>
+  </entry>
+</feed>
