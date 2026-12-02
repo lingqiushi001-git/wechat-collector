@@ -3,7 +3,9 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from pathlib import Path
 
+from . import __version__
 from .config import (
     ConfigError, check_local_path, load_config, read_profile_settings, resolve_profile,
     validate_data_dir, valid_http_url,
@@ -12,7 +14,8 @@ from .contract import STATUSES, build_envelope, diagnostic, emit_json, make_run_
 from .doctor import doctor
 from .lock import LockBusyError, file_lock
 from .state import read_state, write_json
-from .sync_service import import_legacy, sync
+from .ledger import LEDGER_NAME
+from .sync_service import import_legacy, rebuild_ledger, sync
 
 
 class ArgumentError(ValueError):
@@ -45,7 +48,8 @@ def _globals(parser):
 def _parser():
     root = Parser(prog="wechat-collector", description="归档微信公众号 RSS 与 Atom 订阅")
     _globals(root)
-    verbs = root.add_subparsers(dest="verb", required=True)
+    root.add_argument("--version", action="store_true", help="显示版本号")
+    verbs = root.add_subparsers(dest="verb")
 
     def command(parent, name, summary):
         parser = parent.add_parser(name, help=summary, description=summary)
@@ -55,6 +59,7 @@ def _parser():
     command(verbs, "init", "初始化本机 profile")
     command(verbs, "doctor", "检查配置、目录和本机运行环境")
     command(verbs, "import-legacy", "从旧台账导入正文索引")
+    command(verbs, "rebuild-ledger", "从本机状态重建台账")
     command(verbs, "report", "读取归档状态与订阅源水位")
     synchronize = command(verbs, "sync", "抓取订阅源并归档")
     synchronize.add_argument("--limit", type=int, default=0, help="最多归档的文章数，0 表示不限")
@@ -87,17 +92,37 @@ def _init(args, config, finish):
     with _settings_lock(config):
         if path.is_symlink():
             raise ConfigError("本机配置不得是符号链接")
-        if path.exists():
+        exists = path.exists()
+        if exists and not hasattr(args, "data_dir"):
             return finish("no_change", "NO_CHANGE", "本机 profile 已存在")
         settings = read_profile_settings(config.profile_dir)
         if hasattr(args, "data_dir"):
-            settings["data_dir"] = str(config.data_dir)
-        settings.setdefault("timezone", "Asia/Shanghai")
-        settings.setdefault("network", {"proxy_mode": "direct"})
-        settings.setdefault("assets", {"download_images": False})
-        settings.setdefault("feeds", {})
-        write_json(path, settings)
+            if "data_dir" in settings:
+                saved = settings["data_dir"]
+                if not isinstance(saved, str) or not saved.strip():
+                    raise ConfigError("data_dir 必须是非空目录路径")
+                if Path(saved).expanduser().resolve() != config.data_dir:
+                    raise ConfigError("本机 profile 已绑定其他交付目录，请使用原目录或新建 profile")
+                if exists:
+                    return finish("no_change", "NO_CHANGE", "本机 profile 已使用指定交付目录")
+            else:
+                with file_lock(config.lock_dir / "state.lock"):
+                    check_local_path(config.state_path)
+                    if config.state_path.exists() or config.state_path.is_symlink():
+                        raise ConfigError("本机 profile 已有归档状态，无法重新绑定交付目录，请使用原目录或新建 profile")
+                    settings["data_dir"] = str(config.data_dir)
+                    _write_initial_settings(path, settings)
+                return finish("ok", "OK", "本机 profile 的交付目录已保存")
+        _write_initial_settings(path, settings)
     return finish("ok", "OK", "本机 profile 已初始化")
+
+
+def _write_initial_settings(path, settings):
+    settings.setdefault("timezone", "Asia/Shanghai")
+    settings.setdefault("network", {"proxy_mode": "direct"})
+    settings.setdefault("assets", {"download_images": False})
+    settings.setdefault("feeds", {})
+    write_json(path, settings)
 
 
 def _subscribe(args, config, finish):
@@ -162,6 +187,15 @@ def main(argv=None) -> int:
     try:
         args = _parser().parse_args(argv)
         machine = getattr(args, "json", False)
+        if args.version:
+            version = f"wechat-collector {__version__}"
+            if machine:
+                emit_json(finish("ok", "VERSION", version, metrics={"version": __version__}))
+            else:
+                print(version)
+            return 0
+        if args.verb is None:
+            raise ArgumentError("请指定子命令，可通过 --help 查看用法")
         profile = resolve_profile(getattr(args, "profile", None))
         if args.verb == "sync" and args.limit < 0:
             raise ArgumentError("limit 必须是非负整数")
@@ -170,6 +204,11 @@ def main(argv=None) -> int:
             envelope = sync(config, limit=args.limit, dry_run=args.dry_run, run_id=run_id, started=started)
         elif args.verb == "import-legacy":
             envelope = import_legacy(config, run_id=run_id, started=started)
+        elif args.verb == "rebuild-ledger":
+            if rebuild_ledger(config):
+                envelope = finish("ok", "OK", "台账已重建", artifacts=[{"type": "ledger", "path": LEDGER_NAME}])
+            else:
+                envelope = finish("no_change", "NO_CHANGE", "台账已与本机状态一致")
         elif args.verb == "doctor":
             metrics, warnings, errors = doctor(config)
             busy = any(error["code"] == "LOCK_BUSY" for error in errors)

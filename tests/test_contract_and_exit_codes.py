@@ -12,6 +12,7 @@ from unittest.mock import patch
 from wechat_collector import cli
 from wechat_collector.config import ConfigError, default_home_dir, load_config, parse_simple_yaml
 from wechat_collector.contract import EXIT_STATUSES, REQUIRED_FIELDS, STATUSES, build_envelope, validate_envelope
+from wechat_collector.ledger import LEDGER_NAME
 from wechat_collector.sync_service import sync
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,7 +72,74 @@ class ContractTests(unittest.TestCase):
                 self.assertTrue(preview["metrics"]["planned"])
             self.assertEqual(self.invoke("report", "--home", home, "--json")[0], 0)
             self.assertEqual(self.invoke("import-legacy", "--home", home, "--json")[0], 50)
+            self.assertEqual(self.invoke("rebuild-ledger", "--home", home, "--json")[0], 50)
             self.assertEqual(self.invoke("--home", home, "subscribe", "remove", "示例", "--json")[0], 0)
+
+    def test_version(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(cli.main(["--version"]), 0)
+        self.assertEqual(output.getvalue(), "wechat-collector 0.2.0\n")
+        self.assertEqual(self.invoke("--version", "--json")[1]["metrics"]["version"], "0.2.0")
+
+    def test_init_saves_directory_once_and_preserves_existing_settings(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True):
+            root = Path(temp).resolve()
+            args = ("--home", str(root / "home"), "--json")
+            data = str(root / "新交付")
+            self.assertEqual(self.invoke(*args, "init")[1]["status"], "ok")
+            self.invoke(*args, "subscribe", "add", "示例", "https://example.test/feed")
+            self.assertEqual(self.invoke(*args, "init", "--data-dir", data)[1]["status"], "ok")
+            config = load_config(home=root / "home")
+            self.assertEqual(str(config.data_dir), data)
+            self.assertIn("示例", config.feeds)
+            self.assertEqual(self.invoke(*args, "init")[1]["status"], "no_change")
+            self.assertEqual(self.invoke(*args, "init", "--data-dir", data)[1]["status"], "no_change")
+            different = self.invoke(*args, "init", "--data-dir", str(root / "其他交付"))
+            self.assertEqual(different[0], 50)
+            self.assertIn("已绑定", different[1]["message"])
+            self.assertEqual(load_config(home=root / "home").data_dir, config.data_dir)
+
+    def test_init_rejects_binding_existing_state_without_saved_directory(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True):
+            root = Path(temp).resolve()
+            home = root / "home"
+            args = ("--home", str(home), "--json")
+            self.invoke(*args, "init")
+            self.invoke(*args, "subscribe", "add", "示例", "https://example.test/feed")
+            config = load_config(home=home)
+            payload = (CONTRACT / "fixtures" / "sample_atom.xml").read_bytes()
+            self.assertEqual(sync(config, transport=lambda request, timeout: payload)["status"], "ok")
+            before = (config.profile_dir / "config.json").read_bytes()
+            code, result = self.invoke(*args, "init", "--data-dir", str(root / "其他交付"))
+            self.assertEqual(code, 50)
+            self.assertIn("已有归档状态", result["message"])
+            self.assertEqual((config.profile_dir / "config.json").read_bytes(), before)
+
+    def test_rebuild_ledger_uses_existing_state_without_network(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True):
+            config = load_config(home=Path(temp).resolve() / "home")
+            args = ("--home", str(config.home), "--json")
+            self.invoke(*args, "init")
+            self.invoke(*args, "subscribe", "add", "示例", "https://example.test/feed")
+            payload = (CONTRACT / "fixtures" / "sample_atom.xml").read_bytes()
+            self.assertEqual(sync(load_config(home=config.home), transport=lambda request, timeout: payload)["status"], "ok")
+            ledger = config.data_dir / LEDGER_NAME
+            expected = ledger.read_bytes()
+            state = config.state_path.read_bytes()
+            with patch("wechat_collector.sync_service.fetch_feed", side_effect=AssertionError("unexpected fetch")):
+                for existing in (None, b"outdated ledger"):
+                    if existing is None:
+                        ledger.unlink()
+                    else:
+                        ledger.write_bytes(existing)
+                    code, result = self.invoke(*args, "rebuild-ledger")
+                    self.assertEqual(code, 0)
+                    self.assertEqual(result["status"], "ok")
+                    self.assertEqual(result["artifacts"], [{"type": "ledger", "path": LEDGER_NAME}])
+                    self.assertEqual(ledger.read_bytes(), expected)
+                    self.assertEqual(config.state_path.read_bytes(), state)
+                self.assertEqual(self.invoke(*args, "rebuild-ledger")[1]["status"], "no_change")
 
     def test_invalid_limit_arguments_and_help(self):
         for args in (("sync", "--limit", "-1"), ("sync", "--limit", "wrong"), ("missing",)):
@@ -91,6 +159,7 @@ class ContractTests(unittest.TestCase):
                 "feeds": {"测试": {"url": "https://example.test:8080/feed?id=2", "enabled": True}},
             }), encoding="utf-8")
             with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root), "WECHAT_COLLECTOR_NETWORK_TIMEOUT_SEC": "6",
+                                        "WECHAT_COLLECTOR_NETWORK_ALLOW_PRIVATE_NETWORK": "false",
                                         "WECHAT_COLLECTOR_DATA_DIR": str(root / "env")}):
                 if os.name != "nt":
                     self.assertEqual(default_home_dir(), root / "wechat-collector")
@@ -98,9 +167,12 @@ class ContractTests(unittest.TestCase):
                 self.assertEqual(cfg.data_dir, root / "cli")
                 self.assertEqual(cfg.network.timeout_sec, 6)
                 self.assertEqual(cfg.network.max_retries, 0)
+                self.assertFalse(cfg.network.allow_private_network)
                 self.assertEqual(cfg.feeds["测试"].url, "https://example.test:8080/feed?id=2")
                 self.assertNotEqual(cfg.state_path, load_config(home=home).state_path)
-            self.assertEqual(load_config(home=home, profile="alpha").data_dir, root / "文件目录")
+            cfg = load_config(home=home, profile="alpha")
+            self.assertEqual(cfg.data_dir, root / "文件目录")
+            self.assertTrue(cfg.network.allow_private_network)
             parsed = parse_simple_yaml("data_dir: '中文 文件:下级'\nfeeds:\n  测试:\n    url: https://example.test:8080/feed?part=a:b#section\n    enabled: true\n")
             self.assertEqual(parsed["data_dir"], "中文 文件:下级")
             self.assertEqual(parsed["feeds"]["测试"]["url"], "https://example.test:8080/feed?part=a:b#section")

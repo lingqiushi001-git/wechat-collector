@@ -37,6 +37,7 @@ def doctor(config: Config) -> tuple[dict, list, list]:
         "arch": platform.machine(),
         "sources_total": len(config.feeds),
         "sources_enabled": sum(feed.enabled for feed in config.feeds.values()),
+        "download_images": config.download_images,
         "lock_idle": None,
     }
     if sys.version_info < (3, 9):
@@ -55,8 +56,6 @@ def doctor(config: Config) -> tuple[dict, list, list]:
             errors.append(diagnostic(key + "_UNAVAILABLE", str(exc)))
     if not metrics["sources_enabled"]:
         warnings.append(diagnostic("NO_ENABLED_SOURCES", "当前没有已启用的订阅源"))
-    if config.download_images:
-        warnings.append(diagnostic("IMAGE_DOWNLOAD_UNAVAILABLE", "当前版本仅保留图片链接"))
     if profile_ready and data_ready:
         try:
             name = lock_name(config.data_dir)

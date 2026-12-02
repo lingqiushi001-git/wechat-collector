@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import os
 import re
+import sys
 import sysconfig
 import unittest
 from pathlib import Path
@@ -25,6 +27,8 @@ class SecurityTests(unittest.TestCase):
             r"\b(?:secre[t]|lic[_]key)\b",
         )
         for path in sorted(ROOT.rglob("*")):
+            if ".git" in path.parts:
+                continue
             with self.subTest(path=path.relative_to(ROOT).as_posix()):
                 self.assertNotIn(path.name.casefold(), FORBIDDEN_NAMES)
                 self.assertNotIn(path.suffix.casefold(), {".db", ".lic", ".png"})
@@ -48,8 +52,12 @@ class SecurityTests(unittest.TestCase):
 
     def test_imports_use_only_stdlib_and_package(self):
         standard = {Path(sysconfig.get_path(name)).resolve() for name in ("stdlib", "platstdlib")}
+        if os.name == "nt":
+            standard.update((Path(prefix) / "DLLs").resolve() for prefix in (sys.prefix, sys.base_prefix))
         excluded = {"site-packages", "dist-packages"}
         for path in sorted(ROOT.rglob("*.py")):
+            if ".git" in path.parts:
+                continue
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.name, feature_version=(3, 9))
             first = tree.body[0]
             self.assertIsInstance(first, ast.ImportFrom, path.name)
@@ -68,7 +76,7 @@ class SecurityTests(unittest.TestCase):
                         continue
                     location = Path(spec.origin).resolve()
                     self.assertTrue(any(location.is_relative_to(root) for root in standard), module)
-                    self.assertFalse(excluded.intersection(location.parts), module)
+                    self.assertFalse(excluded.intersection(part.casefold() for part in location.parts), module)
 
     def test_redacts_headers_queries_env_and_personal_paths(self):
         query_name = "secre" + "t"

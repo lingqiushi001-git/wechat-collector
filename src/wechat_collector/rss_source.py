@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import queue
 import re
+import socket
+import string
 import threading
 import time
 import xml.etree.ElementTree as XML
@@ -11,16 +14,18 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html import escape
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.parse import quote, urljoin, urlsplit
+from urllib.request import AbstractHTTPHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from .config import NetworkConfig, timezone_for
+from . import __version__
+from .config import NetworkConfig, timezone_for, valid_http_url
 
 ATOM = "{http://www.w3.org/2005/Atom}"
 CONTENT = "{http://purl.org/rss/1.0/modules/content/}"
 DC = "{http://purl.org/dc/elements/1.1/}"
 XML_BASE = "{http://www.w3.org/XML/1998/namespace}base"
 MAX_FEED_BYTES = 8 * 1024 * 1024
+MAX_REDIRECTS = 5
 _RETRYABLE = {429, 500, 502, 503, 504}
 
 
@@ -167,12 +172,102 @@ def parse_feed(payload: bytes | str, *, source_url: str = "", timezone_name: str
     return sorted(items, key=lambda item: item.published_at if item.published_valid else "", reverse=True)
 
 
+class LimitedRedirectHandler(HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        location = headers.get("Location") or headers.get("URI")
+        if not location:
+            return None
+        try:
+            count = getattr(req, "redirect_count", 0)
+            if count >= MAX_REDIRECTS:
+                raise SourceError("source_error", "REDIRECT_LIMIT", f"HTTP 重定向超过 {MAX_REDIRECTS} 次")
+            try:
+                url = urljoin(req.full_url, quote(location, safe=string.punctuation, encoding="iso-8859-1"))
+            except ValueError as exc:
+                raise SourceError("source_error", "INVALID_REDIRECT", "HTTP 重定向目标无效") from exc
+            if not valid_http_url(url) or urlsplit(url).username is not None:
+                raise SourceError("source_error", "INVALID_REDIRECT", "HTTP 重定向目标无效")
+            # Older Python 3.9 releases recognize only 307 for method-preserving redirects.
+            redirected = self.redirect_request(req, fp, 307 if code == 308 else code, msg, headers, url)
+            redirected.remove_header("Proxy-authorization")
+            redirected.redirect_count = count + 1
+        finally:
+            fp.close()
+        return self.parent.open(redirected, timeout=req.timeout)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _check_public_ip(ip):
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if not ip.is_global or ip.is_multicast:
+        raise SourceError("source_error", "PRIVATE_NETWORK_BLOCKED", "已禁止访问私有网络或其他非公网地址")
+
+
+def _public_addresses(url):
+    parts = urlsplit(url)
+    try:
+        literal = ipaddress.ip_address(parts.hostname)
+    except ValueError:
+        pass
+    else:
+        _check_public_ip(literal)
+    port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
+    addresses = socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    for _, _, _, _, address in addresses:
+        _check_public_ip(ipaddress.ip_address(address[0]))
+    return addresses
+
+
+class PublicNetworkHandler(AbstractHTTPHandler):
+    # Run after proxy selection and before the standard HTTP(S) handlers.
+    handler_order = 400
+
+    def _open(self, request, connection_type):
+        addresses = _public_addresses(request.full_url)
+        if request.has_proxy() or request._tunnel_host:
+            return self.do_open(connection_type, request)
+
+        def connect(_, timeout, source_address):
+            last_error = OSError("目标没有可连接的公网地址")
+            for family, kind, proto, _, address in addresses:
+                connection = socket.socket(family, kind, proto)
+                try:
+                    connection.settimeout(timeout)
+                    if source_address:
+                        connection.bind(source_address)
+                    connection.connect(address)
+                    return connection
+                except OSError as exc:
+                    connection.close()
+                    last_error = exc
+            raise last_error
+
+        def connection_factory(host, **kwargs):
+            connection = connection_type(host, **kwargs)
+            # Preserve the original hostname for Host and TLS, without resolving it twice.
+            connection._create_connection = connect
+            return connection
+
+        return self.do_open(connection_factory, request)
+
+    def http_open(self, request):
+        return self._open(request, http.client.HTTPConnection)
+
+    def https_open(self, request):
+        return self._open(request, http.client.HTTPSConnection)
+
+
 def make_opener(network: NetworkConfig):
+    handlers = [LimitedRedirectHandler()]
+    if not network.allow_private_network:
+        handlers.append(PublicNetworkHandler())
     if network.proxy_mode == "direct":
-        return build_opener(ProxyHandler({}))
+        handlers.append(ProxyHandler({}))
     if network.proxy_mode == "custom":
-        return build_opener(ProxyHandler(dict.fromkeys(("http", "https"), network.proxy_url)))
-    return build_opener()
+        handlers.append(ProxyHandler(dict.fromkeys(("http", "https"), network.proxy_url)))
+    return build_opener(*handlers)
 
 
 def _retry_after(value: str | None) -> int | None:
@@ -204,14 +299,14 @@ def _retryable_connection(exc: BaseException) -> bool:
     return isinstance(exc, (TimeoutError, OSError, http.client.IncompleteRead, http.client.RemoteDisconnected))
 
 
-def _open_with_deadline(open_request, request: Request, timeout: float):
+def _open_with_deadline(open_request, request: Request, timeout: float, read_response):
     """Bound the caller's wait even during DNS, redirects, or incremental reads."""
     result = queue.Queue(maxsize=1)
 
     def fetch():
         try:
             with open_request(request, timeout=timeout) as response:
-                payload = response.read(MAX_FEED_BYTES + 1)
+                payload = read_response(response)
         except Exception as exc:
             result.put((None, exc))
         else:
@@ -227,15 +322,17 @@ def _open_with_deadline(open_request, request: Request, timeout: float):
     return payload
 
 
-def fetch_feed(
-    url: str, network: NetworkConfig, *, timezone_name: str = "Asia/Shanghai",
+def fetch_http(
+    url: str, network: NetworkConfig, *, accept: str, read_response,
     opener=None, transport=None, clock=time.monotonic, sleep=time.sleep,
-) -> list[FeedItem]:
+):
+    if not valid_http_url(url):
+        raise SourceError("source_error", "INVALID_URL", "请求地址必须是有效的 HTTP(S) URL")
     if transport is None:
         opener = opener if opener is not None else make_opener(network)
     headers = {
-        "User-Agent": "wechat-collector/0.1",
-        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml",
+        "User-Agent": f"wechat-collector/{__version__}",
+        "Accept": accept,
     }
     deadline = clock() + network.total_budget_sec
     last_error = SourceError("source_error", "SOURCE_BUDGET_EXCEEDED", "订阅源用尽请求时间预算")
@@ -247,12 +344,12 @@ def fetch_feed(
         request = Request(url, headers=headers)
         try:
             if transport is None:
-                payload = _open_with_deadline(opener.open, request, timeout)
+                payload = _open_with_deadline(opener.open, request, timeout, read_response)
             else:
                 payload = transport(request, timeout=timeout)
             if clock() >= deadline:
                 raise last_error
-            return parse_feed(payload, source_url=url, timezone_name=timezone_name)
+            return payload
         except HTTPError as exc:
             last_error, retry = _http_error(exc)
             exc.close()
@@ -270,3 +367,15 @@ def fetch_feed(
         if wait:
             sleep(wait)
     raise last_error
+
+
+def fetch_feed(
+    url: str, network: NetworkConfig, *, timezone_name: str = "Asia/Shanghai",
+    opener=None, transport=None, clock=time.monotonic, sleep=time.sleep,
+) -> list[FeedItem]:
+    payload = fetch_http(
+        url, network, accept="application/rss+xml, application/atom+xml, application/xml, text/xml",
+        read_response=lambda response: response.read(MAX_FEED_BYTES + 1),
+        opener=opener, transport=transport, clock=clock, sleep=sleep,
+    )
+    return parse_feed(payload, source_url=url, timezone_name=timezone_name)

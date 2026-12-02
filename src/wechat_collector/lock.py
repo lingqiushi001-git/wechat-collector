@@ -81,16 +81,20 @@ def discard_interrupted_writes(directory: Path, target: Path | None = None) -> N
 
 
 def atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     normalized = content.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    atomic_write_bytes(path, normalized.encode("utf-8"))
+
+
+def atomic_write_bytes(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+            mode="wb", dir=path.parent,
             prefix=_temporary_prefix(path), suffix=".tmp", delete=False,
         ) as handle:
             temporary = Path(handle.name)
-            handle.write(normalized)
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)

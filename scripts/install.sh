@@ -63,7 +63,7 @@ fi
 
 install_args=(--no-deps)
 if [[ -n "$wheel_dir" ]]; then
-    install_args+=(--no-index --find-links "$wheel_dir" --only-binary=:all: wechat-collector==0.1.0)
+    install_args+=(--no-index --find-links "$wheel_dir" --only-binary=:all: wechat-collector==0.2.0)
 else
     install_args+=("$project")
 fi

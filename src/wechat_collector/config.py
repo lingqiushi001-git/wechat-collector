@@ -197,6 +197,7 @@ class NetworkConfig:
     timeout_sec: float = 10.0
     total_budget_sec: float = 30.0
     max_retries: int = 2
+    allow_private_network: bool = True
 
 
 @dataclass(frozen=True)
@@ -308,6 +309,8 @@ def load_config(*, home=None, profile=None, data_dir=None, settings=None) -> Con
         _seconds(setting("NETWORK_TIMEOUT_SEC", network, "timeout_sec", 10), "network.timeout_sec"),
         _seconds(setting("NETWORK_TOTAL_BUDGET_SEC", network, "total_budget_sec", 30), "network.total_budget_sec"),
         retries,
+        _boolean(setting("NETWORK_ALLOW_PRIVATE_NETWORK", network, "allow_private_network", True),
+                 "network.allow_private_network"),
     )
     feeds_env = os.environ.get(ENV_PREFIX + "FEEDS")
     try:

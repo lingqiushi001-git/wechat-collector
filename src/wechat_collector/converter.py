@@ -120,8 +120,9 @@ def _fence(text: str) -> str:
 
 
 class MarkdownRenderer:
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, image_url=None):
         self.base_url = base_url
+        self.image_url = image_url
         self.image_count = 0
         self.proxy_image_count = 0
 
@@ -201,6 +202,8 @@ class MarkdownRenderer:
             if not url:
                 return ""
             self.image_count += 1
+            if self.image_url is not None:
+                url = self.image_url(url, self.image_count)
             self.proxy_image_count += "img-proxy" in url.casefold()
             alt = re.sub(r"\s+", " ", node.attrs.get("alt") or "").replace("[", r"\[").replace("]", r"\]")
             return f"![{alt}](<{url}>)"
@@ -235,12 +238,12 @@ class MarkdownRenderer:
         return text
 
 
-def convert_html(html: str, *, summary_only: bool = False, base_url: str = "") -> ConversionResult:
+def convert_html(html: str, *, summary_only: bool = False, base_url: str = "", image_url=None) -> ConversionResult:
     parser = ArticleParser()
     parser.feed(html)
     parser.close()
     _drop_signature(parser.root)
-    renderer = MarkdownRenderer(base_url)
+    renderer = MarkdownRenderer(base_url, image_url)
     markdown = renderer.blocks(parser.root.children).strip()
     count = len(re.sub(r"\s", "", _visible(parser.root)))
     quality = "empty"

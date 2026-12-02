@@ -4,15 +4,17 @@ import copy
 import hashlib
 import json
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Config, ConfigError, check_local_path, redact_data, validate_data_dir
 from .contract import build_envelope, diagnostic, make_run_id
 from .converter import ConversionResult, convert_html
+from .image_assets import localize_image
 from .ledger import LEDGER_NAME, parse_legacy_ledger, render_ledger, write_ledger
 from .lock import LockBusyError, atomic_write_text, data_lock, discard_interrupted_writes
-from .rss_source import SourceError, fetch_feed
+from .rss_source import SourceError, fetch_feed, make_opener
 from .state import (
     StateError, allocate_filename, article_path, canonicalize_url, check_item, data_identity,
     make_item_hash, make_item_id, portable_path_key, read_state, sorted_items, write_json,
@@ -24,6 +26,13 @@ _QUALITY = {"empty": 0, "summary_only": 1, "full": 2}
 
 class SafetyError(ValueError):
     pass
+
+
+@dataclass
+class Candidate:
+    item: dict
+    body: ConversionResult
+    html: str
 
 
 class Run:
@@ -134,12 +143,44 @@ def _pending_records(config: Config, state: dict, dry_run: bool) -> tuple[list[P
     return completed, adopted
 
 
-def _write_article(config: Config, item: dict, body: ConversionResult, previous: dict | None) -> Path:
+def _localized_body(run: Run, candidate: Candidate, opener) -> ConversionResult:
+    item = candidate.item
+    failures = {}
+
+    def image_url(url, index):
+        try:
+            return localize_image(run.config, item, index, url, opener=opener)
+        except SourceError as exc:
+            code = exc.code
+        except (OSError, ValueError):
+            code = "IMAGE_WRITE_FAILED"
+        failures[code] = failures.get(code, 0) + 1
+        return url
+
+    body = convert_html(
+        candidate.html, summary_only=candidate.body.body_quality == "summary_only",
+        base_url=item["canonical_url"], image_url=image_url,
+    )
+    if failures:
+        count = sum(failures.values())
+        run.warnings.append(diagnostic(
+            "IMAGE_DOWNLOAD_FALLBACK", f"有 {count} 张图片未能本地化，已保留原链接",
+            item_id=item["item_id"], count=count, reasons=failures,
+        ))
+    return body
+
+
+def _write_article(run: Run, candidate: Candidate, previous: dict | None, opener) -> Path:
+    config = run.config
+    item, body = candidate.item, candidate.body
     target = article_path(config.data_dir, item["path"])
     check_local_path(target)
     old_digest = _file_fingerprint(target)
     if target.exists() and (previous is None or old_digest != previous.get("body_digest") or old_digest is None):
         raise SafetyError("正文路径已被占用或原正文已被修改")
+    if config.download_images and body.image_count:
+        body = _localized_body(run, candidate, opener)
+        item["proxy_image_count"] = body.proxy_image_count
     title = " ".join(item["title"].split())
     account = " ".join(item["account"].split())
     content = (
@@ -190,17 +231,19 @@ def _gather(run: Run, state: dict, opener, transport) -> tuple[dict, dict, list[
                 seen_ids.add(item_id)
                 if entry.published_valid:
                     dates.append(entry.published_at)
-                body = convert_html(entry.html, summary_only=entry.summary_only, base_url=canonical)
+                html = entry.html
+                body = convert_html(html, summary_only=entry.summary_only, base_url=canonical)
                 if body.body_quality == "empty" and not entry.summary_only and entry.summary:
-                    body = convert_html(entry.summary, summary_only=True, base_url=canonical)
+                    html = entry.summary
+                    body = convert_html(html, summary_only=True, base_url=canonical)
                 previous = candidates.get(item_id)
                 existing = state["items"].get(item_id)
-                if ((previous and previous[0]["canonical_url"] != canonical)
+                if ((previous and previous.item["canonical_url"] != canonical)
                         or (existing and existing["canonical_url"] != canonical)):
                     raise SafetyError("不同链接产生了相同文章标识")
                 if previous:
                     run.metrics["duplicates"] += 1
-                    before = previous[0]
+                    before = previous.item
                     if (_QUALITY[body.body_quality], entry.published_at) <= (
                         _QUALITY[before["body_quality"]], before["published_at"],
                     ):
@@ -212,7 +255,7 @@ def _gather(run: Run, state: dict, opener, transport) -> tuple[dict, dict, list[
                     "char_count": body.char_count, "image_count": body.image_count,
                     "proxy_image_count": body.proxy_image_count, "body_quality": body.body_quality,
                 }
-                candidates[item_id] = (item, body)
+                candidates[item_id] = Candidate(item, body, html)
             except ValueError as exc:
                 run.errors.append(diagnostic("ITEM_INVALID", str(exc), source=name, stage="convert"))
         previous = state["feeds"].get(name, {})
@@ -253,23 +296,16 @@ def _all_sources_failed(run: Run, failures: list[SourceError]) -> dict:
     return run.finish("blocked", "ALL_SOURCES_FAILED", "没有成功拉取的订阅源", {"action": "doctor"})
 
 
-def _sync_locked(run: Run, limit: int, opener, transport) -> dict:
-    config = run.config
-    state = read_state(config.state_path, config.data_dir)
-    run.phase("preflight")
-    candidates, water, failures = _gather(run, state, opener, transport)
-    if not water:
-        return _all_sources_failed(run, failures)
-
+def _checked_ledger(config: Config) -> Path:
     ledger = config.data_dir / LEDGER_NAME
     check_local_path(ledger)
     if ledger.is_symlink() or (ledger.exists() and not ledger.is_file()):
         raise SafetyError("台账路径不是普通文件")
-    if ledger.exists() and not config.state_path.exists():
-        raise SafetyError("发现既有台账，请先执行 import-legacy 建立状态")
-    pending, recovered = _pending_records(config, state, run.planned)
-    run.metrics["recovered"] = len(recovered)
-    destination = article_path(config.data_dir, ARTICLES + "/check.md").parent
+    return ledger
+
+
+def _select_articles(run: Run, state: dict, candidates: dict) -> tuple[list, set[str]]:
+    destination = article_path(run.config.data_dir, ARTICLES + "/check.md").parent
     check_local_path(destination)
     if destination.exists() and not destination.is_dir():
         raise SafetyError("文章归档目录被其他文件占用")
@@ -280,7 +316,7 @@ def _sync_locked(run: Run, limit: int, opener, transport) -> dict:
     )
 
     selected = []
-    for item in sorted_items(record for record, _ in candidates.values()):
+    for item in sorted_items(candidate.item for candidate in candidates.values()):
         item_id = item["item_id"]
         previous = state["items"].get(item_id)
         if previous is not None:
@@ -289,25 +325,33 @@ def _sync_locked(run: Run, limit: int, opener, transport) -> dict:
             if _QUALITY[item["body_quality"]] <= _QUALITY[previous["body_quality"]]:
                 run.metrics["duplicates"] += 1
                 continue
-        selected.append((item, candidates[item_id][1], previous))
+        selected.append((candidates[item_id], previous))
     run.phase("archive", candidates=len(selected))
-    for item, body, previous in selected[:limit or None]:
+    return selected, occupied
+
+
+def _archive_articles(run: Run, state: dict, selected: list, occupied: set[str], pending: list, opener) -> None:
+    for candidate, previous in selected:
+        item = candidate.item
         item_id = item["item_id"]
         relative = previous["path"] if previous else ARTICLES + "/" + allocate_filename(item["title"], item_id, occupied)
         item["path"] = relative
         try:
             if not run.planned:
-                pending.append(_write_article(config, item, body, previous))
+                pending.append(_write_article(run, candidate, previous, opener))
             state["items"][item_id] = item
             occupied.add(Path(relative).name)
             run.metrics["updated" if previous else "new"] += 1
-            run.metrics["degraded"] += body.body_quality != "full"
+            run.metrics["degraded"] += candidate.body.body_quality != "full"
             run.artifact("article", relative)
         except (OSError, ValueError) as exc:
             run.errors.append(diagnostic("ARTICLE_WRITE_FAILED", str(exc), item_id=item_id, stage="archive"))
             run.phase("article_failed", code="ARTICLE_WRITE_FAILED", item_id=item_id, message=str(exc))
 
-    changed = bool(run.metrics["new"] or run.metrics["updated"] or recovered)
+
+def _commit_sync(run: Run, state: dict, ledger: Path, pending: list, water: dict, candidates: dict) -> dict:
+    config = run.config
+    changed = bool(run.metrics["new"] or run.metrics["updated"] or run.metrics["recovered"])
     has_errors = bool(run.errors)
     completed = changed or run.metrics["sources_empty"] or state["items"].keys() & candidates.keys()
     if has_errors and not completed:
@@ -341,6 +385,26 @@ def _sync_locked(run: Run, limit: int, opener, transport) -> dict:
     return run.finish("no_change", "NO_CHANGE", "同步预演无新增" if run.planned else "同步完成，归档无变化")
 
 
+def _sync_locked(run: Run, limit: int, opener, transport) -> dict:
+    config = run.config
+    state = read_state(config.state_path, config.data_dir)
+    run.phase("preflight")
+    if opener is None and config.download_images and not run.planned:
+        opener = make_opener(config.network)
+    candidates, water, failures = _gather(run, state, opener, transport)
+    if not water:
+        return _all_sources_failed(run, failures)
+
+    ledger = _checked_ledger(config)
+    if ledger.exists() and not config.state_path.exists():
+        raise SafetyError("发现既有台账，请先执行 import-legacy 建立状态")
+    pending, recovered = _pending_records(config, state, run.planned)
+    run.metrics["recovered"] = len(recovered)
+    selected, occupied = _select_articles(run, state, candidates)
+    _archive_articles(run, state, selected[:limit or None], occupied, pending, opener)
+    return _commit_sync(run, state, ledger, pending, water, candidates)
+
+
 def sync(
     config: Config, *, limit: int = 0, dry_run: bool = False, opener=None, transport=None,
     run_id: str = "", started: float | None = None,
@@ -356,8 +420,6 @@ def sync(
     except (OSError, ConfigError) as exc:
         run.errors.append(diagnostic("INVALID_DATA_DIR", str(exc)))
         return run.finish("invalid", "INVALID_DATA_DIR", "交付目录或 profile 不可用", {"action": "doctor"})
-    if config.download_images:
-        run.warnings.append(diagnostic("IMAGE_DOWNLOAD_UNAVAILABLE", "当前版本仅保留图片链接"))
     if dry_run:
         return _run_sync(run, limit, opener, transport)
     try:
@@ -379,6 +441,21 @@ def _run_sync(run: Run, limit: int, opener, transport) -> dict:
         result = run.finish("blocked", "COMMIT_BLOCKED", "同步安全检查或提交失败", {"action": "doctor"})
     run.phase("finished", status=result["status"], code=result["code"])
     return result
+
+
+def rebuild_ledger(config: Config) -> bool:
+    validate_data_dir(config.data_dir)
+    with _locked(config):
+        state = read_state(config.state_path, config.data_dir)
+        if not config.state_path.is_file():
+            raise ConfigError("缺少 state.json，请先同步或导入旧台账")
+        ledger = _checked_ledger(config)
+        expected = render_ledger(state["items"]).encode("utf-8")
+        if ledger.exists() and ledger.read_bytes() == expected:
+            return False
+        discard_interrupted_writes(config.data_dir, ledger)
+        write_ledger(ledger, state["items"])
+        return True
 
 
 def import_legacy(config: Config, *, run_id: str = "", started: float | None = None) -> dict:
