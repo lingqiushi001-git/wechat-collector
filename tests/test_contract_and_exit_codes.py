@@ -96,14 +96,17 @@ class ContractTests(unittest.TestCase):
                     cli.main(("sync", "--json"))
 
     def test_image_workers_config_is_bounded(self):
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(load_config(settings={}).assets.image_workers, 4)
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(load_config(home=home, settings={}).assets.image_workers, 4)
             for value in (0, 9, 1.0, "1.5", True):
                 with self.subTest(value=value), self.assertRaisesRegex(ConfigError, "assets.image_workers"):
-                    load_config(settings={"assets": {"image_workers": value}})
+                    load_config(home=home, settings={"assets": {"image_workers": value}})
             for value in (1, 8):
                 with self.subTest(value=value):
-                    self.assertEqual(load_config(settings={"assets": {"image_workers": value}}).assets.image_workers, value)
+                    self.assertEqual(
+                        load_config(home=home, settings={"assets": {"image_workers": value}}).assets.image_workers,
+                        value,
+                    )
             with patch.dict(os.environ, {
                 "WECHAT_COLLECTOR_ASSETS_DOWNLOAD_IMAGES": "true",
                 "WECHAT_COLLECTOR_ASSETS_IMAGE_WORKERS": "6",
@@ -111,7 +114,7 @@ class ContractTests(unittest.TestCase):
                 "WECHAT_COLLECTOR_ASSETS_IMAGE_RUN_BUDGET_SEC": "3600",
                 "WECHAT_COLLECTOR_ASSETS_IMAGE_HOST_FAILURE_LIMIT": "10",
             }):
-                config = load_config(settings={"assets": {"image_workers": 2}})
+                config = load_config(home=home, settings={"assets": {"image_workers": 2}})
                 self.assertEqual(config.assets.image_workers, 6)
                 self.assertEqual(config.assets.image_budget_sec, 1.5)
                 self.assertEqual(config.assets.image_run_budget_sec, 3600.0)
@@ -125,7 +128,7 @@ class ContractTests(unittest.TestCase):
             }.items():
                 for value in values:
                     with self.subTest(key=key, value=value), self.assertRaisesRegex(ConfigError, "assets." + key):
-                        load_config(settings={"assets": {key: value}})
+                        load_config(home=home, settings={"assets": {key: value}})
 
     def test_doctor_on_fresh_profile_does_not_warn_about_missing_data_dir(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True):
