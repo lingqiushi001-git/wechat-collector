@@ -14,6 +14,9 @@ _LOCAL_ONLY = {"." + "venv", "wx" + ".lic", "db" + ".db"}
 
 
 def _scan_data_dir(data_dir: Path, warnings: list) -> None:
+    if not data_dir.is_dir():
+        return
+
     def scan_error(exc):
         warnings.append(diagnostic("DATA_SCAN_FAILED", str(exc)))
 

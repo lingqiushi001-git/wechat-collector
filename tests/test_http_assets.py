@@ -2,21 +2,25 @@ from __future__ import annotations
 
 import base64
 import http.client
+import io
 import os
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from wechat_collector import rss_source, sync_service
-from wechat_collector.config import NetworkConfig, load_config
+from wechat_collector.config import FeedConfig, NetworkConfig, load_config
 from wechat_collector.doctor import doctor
-from wechat_collector.image_assets import MAX_IMAGE_BYTES
+from wechat_collector.image_assets import MAX_IMAGE_BYTES, ImageDownloader
 from wechat_collector.rss_source import SourceError, fetch_feed
 from wechat_collector.state import read_state
 from wechat_collector.sync_service import sync
@@ -80,12 +84,22 @@ def http_fixture(routes):
                 thread.join(timeout=3)
 
 
-def article_feed(html):
-    return (
-        '<rss xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>测试公众号</title>'
-        '<item><title>文章</title><link>https://example.test/article</link>'
-        f'<content:encoded><![CDATA[<p>正文</p>{html}]]></content:encoded></item></channel></rss>'
-    ).encode("utf-8")
+def article_feed(html, *, older_html=None):
+    def article(path, date, body):
+        return (f'<item><title>文章</title><link>https://example.test/{path}</link><pubDate>{date}</pubDate>'
+                f'<content:encoded><![CDATA[<p>正文</p>{body}]]></content:encoded></item>')
+
+    items = article("article", "2026-01-02T00:00:00Z", html)
+    if older_html is not None:
+        items += article("older", "2026-01-01T00:00:00Z", older_html)
+    return ('<rss xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>测试公众号</title>'
+            + items + '</channel></rss>').encode("utf-8")
+
+
+def image_response(payload=PNG):
+    response = io.BytesIO(payload)
+    response.headers = {"Content-Type": "image/png"}
+    return response
 
 
 class ImageTests(unittest.TestCase):
@@ -119,7 +133,8 @@ class ImageTests(unittest.TestCase):
             )
             config = self.config(url)
             result = sync(config)
-            self.assertEqual(requests, ["/rss", "/img-proxy", "/image", "/second.png"])
+            self.assertEqual(requests[0], "/rss")
+            self.assertCountEqual(requests[1:], ["/img-proxy", "/image", "/second.png"])
         self.assertEqual(result["status"], "ok", result)
         self.assertEqual(result["warnings"], [])
         item, markdown = self.article(config)
@@ -129,6 +144,97 @@ class ImageTests(unittest.TestCase):
             self.assertIn(f"(<../{relative}>)", markdown)
         self.assertEqual((item["image_count"], item["proxy_image_count"]), (2, 0))
         self.assertIs(doctor(config)[0]["download_images"], True)
+
+    def test_four_downloads_overlap_and_keep_the_original_index_order(self):
+        urls = [f"https://{host}.test/{index}" for index, host in enumerate(("a", "a", "b", "b"), start=1)]
+        config = self.config("https://example.test")
+        feed = article_feed("".join(f'<img src="{url}" alt="图{index}">' for index, url in enumerate(urls, start=1)))
+        started = threading.Barrier(4, timeout=3)
+        last_received = threading.Event()
+
+        def open_image(request, timeout):
+            index = urls.index(request.full_url) + 1
+            started.wait()
+            if index == 1:
+                self.assertTrue(last_received.wait(timeout=3))
+            response = image_response(PNG + bytes([index]))
+            if index == 4:
+                last_received.set()
+            return response
+
+        result = sync(config, opener=SimpleNamespace(open=open_image), transport=lambda request, timeout: feed)
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["warnings"], [])
+        item, markdown = self.article(config)
+        for index in range(1, 5):
+            relative = f"assets/images/{item['item_id']}/{index}.png"
+            self.assertEqual((config.data_dir / relative).read_bytes(), PNG + bytes([index]))
+            self.assertIn(f"![图{index}](<../{relative}>)", markdown)
+
+    def test_article_budget_preserves_unfinished_and_unstarted_image_urls(self):
+        urls = [f"https://images.test/{index}" for index in range(5)]
+        config = self.config("https://example.test")
+        feed = article_feed("".join(f'<img src="{url}">' for url in urls))
+        release = threading.Event()
+        slow_requests = []
+
+        def open_image(request, timeout):
+            if request.full_url != urls[0]:
+                slow_requests.append((request.full_url, timeout))
+                release.wait(timeout=5)
+            return image_response()
+
+        started = time.monotonic()
+        try:
+            shorter_budget = partial(ImageDownloader, budget_sec=0.25)
+            with patch.object(sync_service, "ImageDownloader", shorter_budget):
+                result = sync(config, opener=SimpleNamespace(open=open_image), transport=lambda request, timeout: feed)
+        finally:
+            release.set()
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertCountEqual([url for url, _ in slow_requests], urls[1:3])
+        self.assertTrue(all(0 < timeout <= 0.25 for _, timeout in slow_requests))
+        self.assertEqual(result["status"], "ok", result)
+        warning, = result["warnings"]
+        self.assertEqual(warning["reasons"], {"IMAGE_BUDGET_EXCEEDED": 4})
+        item, markdown = self.article(config)
+        self.assertIn(f"../assets/images/{item['item_id']}/1.png", markdown)
+        for url in urls[1:]:
+            self.assertIn(f"(<{url}>)", markdown)
+        self.assertEqual([path.name for path in (config.data_dir / "assets" / "images" / item["item_id"]).iterdir()], ["1.png"])
+
+    def test_two_connection_failures_open_the_host_circuit_across_articles(self):
+        config = self.config("https://example.test")
+        urls = [f"https://broken.test/{index}" for index in range(3)]
+        older_broken = "https://broken.test:8443/older"
+        healthy = "https://healthy.test/image"
+        feed = article_feed("".join(f'<img src="{url}">' for url in urls),
+                            older_html=f'<img src="{older_broken}"><img src="{healthy}">')
+        requested = []
+
+        def open_image(request, timeout):
+            url = request.full_url
+            requested.append(url)
+            if url == urls[0]:
+                raise ConnectionRefusedError("模拟连接被拒绝")
+            if url == urls[1]:
+                raise TimeoutError("模拟请求超时")
+            return image_response()
+
+        result = sync(config, opener=SimpleNamespace(open=open_image), transport=lambda request, timeout: feed)
+        self.assertEqual(result["status"], "ok", result)
+        self.assertCountEqual(requested, [*urls[:2], healthy])
+        self.assertEqual([warning["reasons"] for warning in result["warnings"]], [
+            {"CONNECTION_ERROR": 2, "IMAGE_HOST_CIRCUIT_OPEN": 1}, {"IMAGE_HOST_CIRCUIT_OPEN": 1},
+        ])
+        for item in read_state(config.state_path, config.data_dir)["items"].values():
+            markdown = (config.data_dir / item["path"]).read_text(encoding="utf-8")
+            if item["url"].endswith("/older"):
+                self.assertIn(f"(<{older_broken}>)", markdown)
+                self.assertIn(f"../assets/images/{item['item_id']}/2.png", markdown)
+            else:
+                for url in urls:
+                    self.assertIn(f"(<{url}>)", markdown)
 
     def test_failed_images_keep_their_original_links_and_do_not_block_article(self):
         routes = {
@@ -178,6 +284,18 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(result["status"], "ok", result)
         self.assertEqual(result["warnings"][0]["reasons"], {"PRIVATE_NETWORK_BLOCKED": 1})
         self.assertIn(f"(<{url}>)", self.article(config)[1])
+
+    def test_all_private_feeds_return_the_network_policy_code_and_source_errors(self):
+        config = self.config("http://127.0.0.1")
+        config = replace(config, network=replace(config.network, allow_private_network=False), feeds={
+            "本机": FeedConfig("http://127.0.0.1/rss"), "内网": FeedConfig("http://10.0.0.1/rss"),
+        })
+        result = sync(config)
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertEqual(result["code"], "PRIVATE_NETWORK_BLOCKED")
+        self.assertEqual(result["next"], {"action": "doctor"})
+        self.assertCountEqual([(error["source"], error["code"]) for error in result["errors"]],
+                              [(name, "PRIVATE_NETWORK_BLOCKED") for name in config.feeds])
 
     def test_interrupted_article_upgrade_preserves_images_of_the_committed_version(self):
         updated_image = PNG + b"updated"

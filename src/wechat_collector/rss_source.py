@@ -324,7 +324,7 @@ def _open_with_deadline(open_request, request: Request, timeout: float, read_res
 
 def fetch_http(
     url: str, network: NetworkConfig, *, accept: str, read_response,
-    opener=None, transport=None, clock=time.monotonic, sleep=time.sleep,
+    opener=None, transport=None, clock=time.monotonic, sleep=time.sleep, deadline=None,
 ):
     if not valid_http_url(url):
         raise SourceError("source_error", "INVALID_URL", "请求地址必须是有效的 HTTP(S) URL")
@@ -334,7 +334,8 @@ def fetch_http(
         "User-Agent": f"wechat-collector/{__version__}",
         "Accept": accept,
     }
-    deadline = clock() + network.total_budget_sec
+    request_deadline = clock() + network.total_budget_sec
+    deadline = request_deadline if deadline is None else min(request_deadline, deadline)
     last_error = SourceError("source_error", "SOURCE_BUDGET_EXCEEDED", "订阅源用尽请求时间预算")
     for attempt in range(network.max_retries + 1):
         remaining = deadline - clock()

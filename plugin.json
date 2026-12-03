@@ -1,7 +1,7 @@
 {
   "name": "wechat-collector",
   "displayName": "微信公众号采集器",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "通过 RSS 或 Atom 订阅归档微信公众号文章，并管理 Markdown 台账。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

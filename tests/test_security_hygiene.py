@@ -92,6 +92,8 @@ class SecurityTests(unittest.TestCase):
             self.assertNotIn(value, clean)
         self.assertIn("keep=yes", clean)
         self.assertIn("[REDACTED_PATH]", clean)
+        windows_repr = repr(PRIVATE_PATHS[1] + r"\Personal\file.md")
+        self.assertEqual(redact_text(windows_repr), "'[REDACTED_PATH]'")
         self.assertEqual(redact_text(clean), clean)
         envelope = build_envelope("invalid", "TEST", content, errors=[{"code": "E", "message": content}])
         self.assertEqual(envelope["message"], clean)

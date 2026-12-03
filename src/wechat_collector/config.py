@@ -16,7 +16,7 @@ DEFAULT_PROFILE = "default"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 _SENSITIVE = r"(?:access[_-]?token|refresh[_-]?token|token|api[_-]?key|lic[_-]?key|key|client[_-]?secre[t]|secre[t]|password|passwd|authorization|cookie|auth|signature)"
 _PRIVATE_PATH = re.compile(
-    r"""(?i)(?:(?<!\w)/(?:Users|home)/|[a-z]:[\\/]Users[\\/])[^<>"'\r\n|,;]+"""
+    r"""(?i)(?:(?<!\w)/(?:Users|home)/|[a-z]:[\\/]+Users[\\/]+)[^<>"'\r\n|,;]+"""
 )
 _QUERY_VALUE = re.compile(r"""([?&;])([^=?&#;\s"'<>]+)=[^&#;\s"'<>]*""")
 _SENSITIVE_NAME = re.compile(_SENSITIVE, re.I)

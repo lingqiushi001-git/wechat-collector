@@ -79,8 +79,17 @@ class ContractTests(unittest.TestCase):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.assertEqual(cli.main(["--version"]), 0)
-        self.assertEqual(output.getvalue(), "wechat-collector 0.2.0\n")
-        self.assertEqual(self.invoke("--version", "--json")[1]["metrics"]["version"], "0.2.0")
+        self.assertEqual(output.getvalue(), "wechat-collector 0.2.1\n")
+        self.assertEqual(self.invoke("--version", "--json")[1]["metrics"]["version"], "0.2.1")
+
+    def test_doctor_on_fresh_profile_does_not_warn_about_missing_data_dir(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True):
+            config = load_config(home=Path(temp) / "home", profile="fresh")
+            self.assertFalse(config.data_dir.exists())
+            code, result = self.invoke("--home", str(config.home), "--profile", "fresh", "doctor", "--json")
+            self.assertEqual(code, 0, result)
+            self.assertNotIn("DATA_SCAN_FAILED", {warning["code"] for warning in result["warnings"]})
+            self.assertFalse(config.data_dir.exists())
 
     def test_init_saves_directory_once_and_preserves_existing_settings(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True):

@@ -11,10 +11,10 @@ from pathlib import Path
 from .config import Config, ConfigError, check_local_path, redact_data, validate_data_dir
 from .contract import build_envelope, diagnostic, make_run_id
 from .converter import ConversionResult, convert_html
-from .image_assets import localize_image
+from .image_assets import ImageDownloader
 from .ledger import LEDGER_NAME, parse_legacy_ledger, render_ledger, write_ledger
 from .lock import LockBusyError, atomic_write_text, data_lock, discard_interrupted_writes
-from .rss_source import SourceError, fetch_feed, make_opener
+from .rss_source import SourceError, fetch_feed
 from .state import (
     StateError, allocate_filename, article_path, canonicalize_url, check_item, data_identity,
     make_item_hash, make_item_id, portable_path_key, read_state, sorted_items, write_json,
@@ -143,23 +143,12 @@ def _pending_records(config: Config, state: dict, dry_run: bool) -> tuple[list[P
     return completed, adopted
 
 
-def _localized_body(run: Run, candidate: Candidate, opener) -> ConversionResult:
+def _localized_body(run: Run, candidate: Candidate, images: ImageDownloader) -> ConversionResult:
     item = candidate.item
-    failures = {}
-
-    def image_url(url, index):
-        try:
-            return localize_image(run.config, item, index, url, opener=opener)
-        except SourceError as exc:
-            code = exc.code
-        except (OSError, ValueError):
-            code = "IMAGE_WRITE_FAILED"
-        failures[code] = failures.get(code, 0) + 1
-        return url
-
+    links, failures = images.localize(item, candidate.body.image_urls)
     body = convert_html(
         candidate.html, summary_only=candidate.body.body_quality == "summary_only",
-        base_url=item["canonical_url"], image_url=image_url,
+        base_url=item["canonical_url"], image_url=lambda url, index: links[index - 1],
     )
     if failures:
         count = sum(failures.values())
@@ -170,7 +159,7 @@ def _localized_body(run: Run, candidate: Candidate, opener) -> ConversionResult:
     return body
 
 
-def _write_article(run: Run, candidate: Candidate, previous: dict | None, opener) -> Path:
+def _write_article(run: Run, candidate: Candidate, previous: dict | None, images: ImageDownloader) -> Path:
     config = run.config
     item, body = candidate.item, candidate.body
     target = article_path(config.data_dir, item["path"])
@@ -179,7 +168,7 @@ def _write_article(run: Run, candidate: Candidate, previous: dict | None, opener
     if target.exists() and (previous is None or old_digest != previous.get("body_digest") or old_digest is None):
         raise SafetyError("正文路径已被占用或原正文已被修改")
     if config.download_images and body.image_count:
-        body = _localized_body(run, candidate, opener)
+        body = _localized_body(run, candidate, images)
         item["proxy_image_count"] = body.proxy_image_count
     title = " ".join(item["title"].split())
     account = " ".join(item["account"].split())
@@ -284,6 +273,8 @@ def _all_sources_failed(run: Run, failures: list[SourceError]) -> dict:
     if not failures:
         run.errors.append(diagnostic("NO_ENABLED_SOURCES", "没有已启用的订阅源"))
         return run.finish("blocked", "NO_ENABLED_SOURCES", "没有已启用的订阅源", {"action": "subscribe"})
+    if all(failure.code == "PRIVATE_NETWORK_BLOCKED" for failure in failures):
+        return run.finish("blocked", "PRIVATE_NETWORK_BLOCKED", "订阅源被私网访问策略拦截", {"action": "doctor"})
     kinds = {failure.status for failure in failures}
     if kinds == {"auth_required"}:
         return run.finish("auth_required", "AUTH_REQUIRED", "所有订阅源均需重新认证", {"action": "reauthenticate"})
@@ -330,7 +321,7 @@ def _select_articles(run: Run, state: dict, candidates: dict) -> tuple[list, set
     return selected, occupied
 
 
-def _archive_articles(run: Run, state: dict, selected: list, occupied: set[str], pending: list, opener) -> None:
+def _archive_articles(run: Run, state: dict, selected: list, occupied: set[str], pending: list, images: ImageDownloader) -> None:
     for candidate, previous in selected:
         item = candidate.item
         item_id = item["item_id"]
@@ -338,7 +329,7 @@ def _archive_articles(run: Run, state: dict, selected: list, occupied: set[str],
         item["path"] = relative
         try:
             if not run.planned:
-                pending.append(_write_article(run, candidate, previous, opener))
+                pending.append(_write_article(run, candidate, previous, images))
             state["items"][item_id] = item
             occupied.add(Path(relative).name)
             run.metrics["updated" if previous else "new"] += 1
@@ -389,8 +380,6 @@ def _sync_locked(run: Run, limit: int, opener, transport) -> dict:
     config = run.config
     state = read_state(config.state_path, config.data_dir)
     run.phase("preflight")
-    if opener is None and config.download_images and not run.planned:
-        opener = make_opener(config.network)
     candidates, water, failures = _gather(run, state, opener, transport)
     if not water:
         return _all_sources_failed(run, failures)
@@ -401,7 +390,8 @@ def _sync_locked(run: Run, limit: int, opener, transport) -> dict:
     pending, recovered = _pending_records(config, state, run.planned)
     run.metrics["recovered"] = len(recovered)
     selected, occupied = _select_articles(run, state, candidates)
-    _archive_articles(run, state, selected[:limit or None], occupied, pending, opener)
+    images = ImageDownloader(config, opener=opener)
+    _archive_articles(run, state, selected[:limit or None], occupied, pending, images)
     return _commit_sync(run, state, ledger, pending, water, candidates)
 
 

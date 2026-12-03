@@ -28,6 +28,7 @@ class ConversionResult:
     body_quality: str
     image_count: int
     proxy_image_count: int
+    image_urls: tuple[str, ...] = ()
 
 
 @dataclass
@@ -123,7 +124,7 @@ class MarkdownRenderer:
     def __init__(self, base_url: str, image_url=None):
         self.base_url = base_url
         self.image_url = image_url
-        self.image_count = 0
+        self.image_urls = []
         self.proxy_image_count = 0
 
     def url(self, value: str) -> str:
@@ -201,9 +202,9 @@ class MarkdownRenderer:
             url = self.url(node.attrs.get("data-src") or "") or self.url(node.attrs.get("src") or "")
             if not url:
                 return ""
-            self.image_count += 1
+            self.image_urls.append(url)
             if self.image_url is not None:
-                url = self.image_url(url, self.image_count)
+                url = self.image_url(url, len(self.image_urls))
             self.proxy_image_count += "img-proxy" in url.casefold()
             alt = re.sub(r"\s+", " ", node.attrs.get("alt") or "").replace("[", r"\[").replace("]", r"\]")
             return f"![{alt}](<{url}>)"
@@ -247,8 +248,9 @@ def convert_html(html: str, *, summary_only: bool = False, base_url: str = "", i
     markdown = renderer.blocks(parser.root.children).strip()
     count = len(re.sub(r"\s", "", _visible(parser.root)))
     quality = "empty"
-    if markdown and (count or renderer.image_count):
+    if markdown and (count or renderer.image_urls):
         quality = "summary_only" if summary_only else "full"
     else:
         markdown = ""
-    return ConversionResult(markdown, count, quality, renderer.image_count, renderer.proxy_image_count)
+    return ConversionResult(markdown, count, quality, len(renderer.image_urls), renderer.proxy_image_count,
+                            tuple(renderer.image_urls))
