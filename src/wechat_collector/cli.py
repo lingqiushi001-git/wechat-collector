@@ -62,8 +62,9 @@ def _parser():
     command(verbs, "rebuild-ledger", "从本机状态重建台账")
     command(verbs, "report", "读取归档状态与订阅源水位")
     synchronize = command(verbs, "sync", "抓取订阅源并归档")
-    synchronize.add_argument("--limit", type=int, default=0, help="最多归档的文章数，0 表示不限")
+    synchronize.add_argument("--limit", type=int, default=0, help="归档和补图共用的文章数上限，0 表示不限")
     synchronize.add_argument("--dry-run", action="store_true", help="预演同步并保持文件系统无写入")
+    synchronize.add_argument("--refresh-images", action="store_true", help="下载既有文章中仍使用远程链接的图片")
     subs = command(verbs, "subscribe", "管理订阅源").add_subparsers(dest="subscription", required=True)
     add = command(subs, "add", "新增或更新订阅源")
     add.add_argument("name")
@@ -201,7 +202,8 @@ def main(argv=None) -> int:
             raise ArgumentError("limit 必须是非负整数")
         config = load_config(**_config_options(args))
         if args.verb == "sync":
-            envelope = sync(config, limit=args.limit, dry_run=args.dry_run, run_id=run_id, started=started)
+            envelope = sync(config, limit=args.limit, dry_run=args.dry_run, refresh_images=args.refresh_images,
+                            run_id=run_id, started=started)
         elif args.verb == "import-legacy":
             envelope = import_legacy(config, run_id=run_id, started=started)
         elif args.verb == "rebuild-ledger":
@@ -231,6 +233,9 @@ def main(argv=None) -> int:
         envelope = finish("blocked", "LOCK_BUSY", str(exc))
     except (OSError, ValueError) as exc:
         envelope = finish("invalid", "INVALID_CONFIGURATION", str(exc), next_step={"action": "doctor"})
+    except Exception as exc:
+        machine = True
+        envelope = finish("invalid", "UNEXPECTED_ERROR", f"{type(exc).__name__}: {exc}", next_step={"action": "doctor"})
 
     if machine:
         emit_json(envelope)

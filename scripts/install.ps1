@@ -48,7 +48,7 @@ if ($OfflineWheelDir) {
         throw 'Offline wheel directory does not exist.'
     }
     $wheelPath = (Resolve-Path -LiteralPath $OfflineWheelDir).ProviderPath
-    $installArgs += @('--no-index', '--find-links', $wheelPath, '--only-binary=:all:', 'wechat-collector==0.2.1')
+    $installArgs += @('--no-index', '--find-links', $wheelPath, '--only-binary=:all:', 'wechat-collector==0.2.2')
 } else {
     $installArgs += $project
 }

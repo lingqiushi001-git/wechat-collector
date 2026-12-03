@@ -43,6 +43,29 @@ python -m wechat_collector doctor --json
 
 出现 `WINDOW_GAP_SUSPECTED` 时，报告新旧窗口日期，供用户核对覆盖范围。
 
+### 图片下载与存量补图
+
+| 配置 | 默认值与范围 |
+| --- | --- |
+| `assets.download_images` | `false` |
+| `assets.image_workers` | 4 路，整数，范围 1–8 |
+| `assets.image_budget_sec` | 单篇 60 秒，范围 1–600 秒 |
+| `assets.image_run_budget_sec` | 单次同步共用 300 秒，范围 1–3600 秒 |
+| `assets.image_host_failure_limit` | 2 次，整数，范围 1–10 |
+
+各项可通过 `WECHAT_COLLECTOR_ASSETS_*` 环境变量覆盖，例如 `WECHAT_COLLECTOR_ASSETS_IMAGE_WORKERS`。同一来源可以用满配置的并发数。熔断按来源（origin，即协议、主机和端口）计数，触发后跳过该来源在本次同步的新请求。运行预算用尽后，后续文章直接保留原图链接。
+
+补图前启用 `assets.download_images`，否则返回退出码 50 和 `DOWNLOAD_IMAGES_DISABLED`。运行 `wechat-collector sync --refresh-images --limit 20 --dry-run --json`，查看 `artifacts` 与 `metrics.images_refreshed`。预演不写入文件或请求图片。用户确认后，以相同参数去掉 `--dry-run` 运行。新归档和正文升级优先占用额度，余量用于本地存量文章，旧文章即使已离开订阅窗口也可补图。正式执行时报告实际补图的文章数，文件名、路径和正文质量保持不变。
+
+| 图片降级原因码 | 含义 |
+| --- | --- |
+| `IMAGE_TYPE_UNSUPPORTED` | 缺少图片媒体类型和可识别的扩展名 |
+| `IMAGE_TOO_LARGE` | 图片超过 10 MB |
+| `IMAGE_INCOMPLETE` | 内容为空或长度与响应声明不符 |
+| `IMAGE_BUDGET_EXCEEDED` | 单篇或本次同步的图片下载预算耗尽 |
+| `IMAGE_HOST_CIRCUIT_OPEN` | 当前来源已触发熔断 |
+| `CONNECTION_ERROR` | 连接、请求超时或读取响应时发生网络错误 |
+
 ## L1 可选定时任务
 
 用户选择启用定时同步后，从插件根目录运行对应安装器。沿用已完成预演的本机配置和归档目录。

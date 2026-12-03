@@ -18,9 +18,19 @@ _IMAGE_EXTENSIONS = {
     "svg+xml": ".svg", "apng": ".apng", "heic": ".heic", "heif": ".heif", "jxl": ".jxl",
 }
 _COMMON_SUFFIXES = {*_IMAGE_EXTENSIONS.values(), ".jpeg", ".tif"}
-_MAX_WORKERS = 4
-_HOST_FAILURE_LIMIT = 2
 _CONNECTION_FAILURES = {"CONNECTION_ERROR", "REQUEST_TIMEOUT", "SOURCE_BUDGET_EXCEEDED"}
+
+
+def _origin(url: str) -> str:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = parts.hostname.lower().rstrip(".")
+    if ":" in host:
+        host = f"[{host}]"
+    port = parts.port
+    if port is None:
+        port = 80 if scheme == "http" else 443
+    return f"{scheme}://{host}:{port}"
 
 
 def _read_image(response, original_url):
@@ -88,38 +98,48 @@ def _store_image(config, item, index, image):
 
 
 class ImageDownloader:
-    """Share host failure counts across the articles of one sync."""
+    """Share origin failure counts and the download budget across one sync."""
 
-    def __init__(self, config, *, opener=None, budget_sec=60):
+    def __init__(self, config, *, opener=None, budget_sec=None, run_budget_sec=None):
         self.config = config
         # fetch_http builds an independent default opener per image.
         # Injected openers must support concurrent calls.
         self.opener = opener
-        self.budget_sec = budget_sec
-        self.host_failures = Counter()
+        self.budget_sec = config.assets.image_budget_sec if budget_sec is None else budget_sec
+        run_budget_sec = config.assets.image_run_budget_sec if run_budget_sec is None else run_budget_sec
+        self.run_deadline = time.monotonic() + run_budget_sec
+        self.max_workers = config.assets.image_workers
+        self.failure_limit = config.assets.image_host_failure_limit
+        self.origin_failures = Counter()
 
     def _downloads(self, urls):
-        deadline = time.monotonic() + self.budget_sec
+        started = time.monotonic()
+        deadline = min(started + self.budget_sec, self.run_deadline)
+        if started >= deadline:
+            for _ in urls:
+                yield None, "IMAGE_BUDGET_EXCEEDED"
+            return
         pending = {}
         ready = {}
-        pool = ThreadPoolExecutor(max_workers=_MAX_WORKERS)
+        pool = ThreadPoolExecutor(max_workers=self.max_workers)
         try:
             for index in range(len(urls)):
                 while index not in ready:
                     completed = [
-                        (future.result(), i, host) for i, (host, future) in pending.items() if future.done()
+                        (future.result(), i, origin) for i, (origin, future) in pending.items() if future.done()
                     ]
                     completed.sort(key=lambda entry: entry[0][0])
-                    for (finished_at, image, reason), i, host in completed:
+                    for (finished_at, image, reason), i, origin in completed:
                         del pending[i]
                         if finished_at >= deadline:
                             ready[i] = (None, "IMAGE_BUDGET_EXCEEDED")
                         else:
                             ready[i] = (image, reason)
-                            if reason in _CONNECTION_FAILURES:
-                                self.host_failures[host] += 1
-                            else:
-                                self.host_failures.pop(host, None)
+                            if self.origin_failures[origin] < self.failure_limit:
+                                if reason in _CONNECTION_FAILURES:
+                                    self.origin_failures[origin] += 1
+                                else:
+                                    self.origin_failures.pop(origin, None)
                     if index in ready:
                         break
                     if time.monotonic() >= deadline:
@@ -127,20 +147,18 @@ class ImageDownloader:
                             yield ready.pop(i, (None, "IMAGE_BUDGET_EXCEEDED"))
                         return
 
-                    active = Counter(host for host, _ in pending.values())
+                    active = Counter(origin for origin, _ in pending.values())
                     # Bound the number of payloads waiting to be written in original index order.
-                    for i in range(index, min(index + _MAX_WORKERS, len(urls))):
+                    for i in range(index, min(index + self.max_workers, len(urls))):
                         if i in pending or i in ready:
                             continue
-                        host = urlsplit(urls[i]).hostname.rstrip(".")
-                        failures = self.host_failures[host]
-                        if failures >= _HOST_FAILURE_LIMIT:
+                        origin = _origin(urls[i])
+                        if self.origin_failures[origin] >= self.failure_limit:
                             ready[i] = (None, "IMAGE_HOST_CIRCUIT_OPEN")
-                        elif failures + active[host] < _HOST_FAILURE_LIMIT:
-                            # Reserve room for each in-flight request to fail before submitting more.
+                        elif len(pending) < self.max_workers and active[origin] < self.max_workers:
                             future = pool.submit(_download_image, urls[i], self.config.network, deadline, self.opener)
-                            pending[i] = (host, future)
-                            active[host] += 1
+                            pending[i] = (origin, future)
+                            active[origin] += 1
                     if index not in ready:
                         wait([future for _, future in pending.values()],
                              timeout=max(0, deadline - time.monotonic()), return_when=FIRST_COMPLETED)

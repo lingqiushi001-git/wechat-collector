@@ -79,8 +79,53 @@ class ContractTests(unittest.TestCase):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.assertEqual(cli.main(["--version"]), 0)
-        self.assertEqual(output.getvalue(), "wechat-collector 0.2.1\n")
-        self.assertEqual(self.invoke("--version", "--json")[1]["metrics"]["version"], "0.2.1")
+        self.assertEqual(output.getvalue(), "wechat-collector 0.2.2\n")
+        self.assertEqual(self.invoke("--version", "--json")[1]["metrics"]["version"], "0.2.2")
+
+    def test_unexpected_exception_still_emits_one_envelope(self):
+        with patch.object(cli, "load_config", side_effect=RuntimeError("读写失败 /Users/example/private")):
+            for args in (("sync", "--json"), ("sync",)):
+                with self.subTest(args=args):
+                    code, result = self.invoke(*args)
+                    self.assertEqual((code, result["status"], result["code"]), (50, "invalid", "UNEXPECTED_ERROR"))
+                    self.assertEqual(result["message"], "RuntimeError: 读写失败 [REDACTED_PATH]")
+                    self.assertEqual(result["next"], {"action": "doctor"})
+        for exception in (KeyboardInterrupt, SystemExit):
+            with self.subTest(exception=exception), patch.object(cli, "load_config", side_effect=exception):
+                with self.assertRaises(exception):
+                    cli.main(("sync", "--json"))
+
+    def test_image_workers_config_is_bounded(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(load_config(settings={}).assets.image_workers, 4)
+            for value in (0, 9, 1.0, "1.5", True):
+                with self.subTest(value=value), self.assertRaisesRegex(ConfigError, "assets.image_workers"):
+                    load_config(settings={"assets": {"image_workers": value}})
+            for value in (1, 8):
+                with self.subTest(value=value):
+                    self.assertEqual(load_config(settings={"assets": {"image_workers": value}}).assets.image_workers, value)
+            with patch.dict(os.environ, {
+                "WECHAT_COLLECTOR_ASSETS_DOWNLOAD_IMAGES": "true",
+                "WECHAT_COLLECTOR_ASSETS_IMAGE_WORKERS": "6",
+                "WECHAT_COLLECTOR_ASSETS_IMAGE_BUDGET_SEC": "1.5",
+                "WECHAT_COLLECTOR_ASSETS_IMAGE_RUN_BUDGET_SEC": "3600",
+                "WECHAT_COLLECTOR_ASSETS_IMAGE_HOST_FAILURE_LIMIT": "10",
+            }):
+                config = load_config(settings={"assets": {"image_workers": 2}})
+                self.assertEqual(config.assets.image_workers, 6)
+                self.assertEqual(config.assets.image_budget_sec, 1.5)
+                self.assertEqual(config.assets.image_run_budget_sec, 3600.0)
+                self.assertEqual(config.assets.image_host_failure_limit, 10)
+                self.assertIs(config.download_images, True)
+                self.assertIs(config.assets.download_images, True)
+            for key, values in {
+                "image_budget_sec": (0.5, 601, "nan", True),
+                "image_run_budget_sec": (0, 3601, "inf", False),
+                "image_host_failure_limit": (0, 11, 2.5, False),
+            }.items():
+                for value in values:
+                    with self.subTest(key=key, value=value), self.assertRaisesRegex(ConfigError, "assets." + key):
+                        load_config(settings={"assets": {key: value}})
 
     def test_doctor_on_fresh_profile_does_not_warn_about_missing_data_dir(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True):

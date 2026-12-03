@@ -5,7 +5,7 @@ import math
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote_plus, urlsplit
@@ -207,6 +207,15 @@ class FeedConfig:
 
 
 @dataclass(frozen=True)
+class AssetsConfig:
+    download_images: bool = False
+    image_workers: int = 4
+    image_budget_sec: float = 60.0
+    image_run_budget_sec: float = 300.0
+    image_host_failure_limit: int = 2
+
+
+@dataclass(frozen=True)
 class Config:
     home: Path
     profile: str
@@ -215,6 +224,12 @@ class Config:
     network: NetworkConfig
     download_images: bool
     feeds: dict[str, FeedConfig]
+    assets: AssetsConfig = AssetsConfig()
+
+    def __post_init__(self):
+        # Keep existing constructors and dataclasses.replace(download_images=...) working.
+        if self.assets.download_images != self.download_images:
+            object.__setattr__(self, "assets", replace(self.assets, download_images=self.download_images))
 
     @property
     def profile_dir(self) -> Path:
@@ -254,6 +269,21 @@ def _seconds(value, field: str) -> float:
         raise ConfigError(f"{field} 必须是正数") from exc
     if type(value) is bool or not math.isfinite(result) or result <= 0:
         raise ConfigError(f"{field} 必须是有限正数")
+    return result
+
+
+def _bounded_integer(value, field: str, maximum: int) -> int:
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,2}", value):
+        value = int(value)
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise ConfigError(f"{field} 必须是 1 至 {maximum} 的整数")
+    return value
+
+
+def _bounded_seconds(value, field: str, maximum: int) -> float:
+    result = _seconds(value, field)
+    if not 1 <= result <= maximum:
+        raise ConfigError(f"{field} 必须在 1 至 {maximum} 秒之间")
     return result
 
 
@@ -327,8 +357,19 @@ def load_config(*, home=None, profile=None, data_dir=None, settings=None) -> Con
             raise ConfigError("订阅源地址必须是有效的 HTTP(S) URL")
         feeds[name] = FeedConfig(url, _boolean(feed.get("enabled", True), "feed.enabled"))
 
-    images = _boolean(setting("ASSETS_DOWNLOAD_IMAGES", assets, "download_images", False), "assets.download_images")
-    return Config(home, profile, target, zone, net, images, feeds)
+    defaults = AssetsConfig()
+
+    def asset(key):
+        return setting("ASSETS_" + key.upper(), assets, key, getattr(defaults, key))
+
+    image_options = AssetsConfig(
+        download_images=_boolean(asset("download_images"), "assets.download_images"),
+        image_workers=_bounded_integer(asset("image_workers"), "assets.image_workers", 8),
+        image_budget_sec=_bounded_seconds(asset("image_budget_sec"), "assets.image_budget_sec", 600),
+        image_run_budget_sec=_bounded_seconds(asset("image_run_budget_sec"), "assets.image_run_budget_sec", 3600),
+        image_host_failure_limit=_bounded_integer(asset("image_host_failure_limit"), "assets.image_host_failure_limit", 10),
+    )
+    return Config(home, profile, target, zone, net, image_options.download_images, feeds, image_options)
 
 
 def validate_data_dir(path: Path) -> None:

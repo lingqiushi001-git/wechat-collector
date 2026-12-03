@@ -3,12 +3,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .config import Config, ConfigError, check_local_path, redact_data, validate_data_dir
+from .config import Config, ConfigError, check_local_path, redact_data, valid_http_url, validate_data_dir
 from .contract import build_envelope, diagnostic, make_run_id
 from .converter import ConversionResult, convert_html
 from .image_assets import ImageDownloader
@@ -22,6 +23,17 @@ from .state import (
 
 ARTICLES = "文章类"
 _QUALITY = {"empty": 0, "summary_only": 1, "full": 2}
+# Match inline Markdown images in collector and legacy archives, skipping code examples.
+_ARCHIVED_IMAGE = re.compile(
+    r"^[ \t]{0,3}(?P<fence>\x60{3,}|~{3,})[^\n]*\n[\s\S]*?"
+    r"(?:^[ \t]{0,3}(?P=fence)[\x60~]*[ \t]*(?=\n|$)|\Z)"
+    r"|(?P<ticks>\x60+)(?!\x60)[\s\S]*?(?<!\x60)(?P=ticks)(?!\x60)"
+    r"|(?<!\\)!\[(?:\\[^\n]|[^\]\\\n])*\]\([ \t]*"
+    r"(?:<(?P<angle>[^<>\n]+)>|(?P<bare>(?:[^\s<>()\\]|\([^()\s]*\))+))"
+    r"""(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)""",
+    re.MULTILINE,
+)
+_PROXY_IMAGE_META = re.compile(r"^[ \t]*(?:-[ \t]*)?proxy_image_count[ \t]*[:：][^\n]*$", re.MULTILINE)
 
 
 class SafetyError(ValueError):
@@ -143,20 +155,25 @@ def _pending_records(config: Config, state: dict, dry_run: bool) -> tuple[list[P
     return completed, adopted
 
 
-def _localized_body(run: Run, candidate: Candidate, images: ImageDownloader) -> ConversionResult:
-    item = candidate.item
-    links, failures = images.localize(item, candidate.body.image_urls)
-    body = convert_html(
-        candidate.html, summary_only=candidate.body.body_quality == "summary_only",
-        base_url=item["canonical_url"], image_url=lambda url, index: links[index - 1],
-    )
+def _localize_images(run: Run, item: dict, urls, images: ImageDownloader) -> list[str]:
+    links, failures = images.localize(item, urls)
     if failures:
         count = sum(failures.values())
         run.warnings.append(diagnostic(
             "IMAGE_DOWNLOAD_FALLBACK", f"有 {count} 张图片未能本地化，已保留原链接",
             item_id=item["item_id"], count=count, reasons=failures,
         ))
-    return body
+    return links
+
+
+def _localized_body(run: Run, candidate: Candidate, images: ImageDownloader) -> ConversionResult:
+    item = candidate.item
+    links = _localize_images(run, item, candidate.body.image_urls, images)
+    return convert_html(
+        candidate.html, summary_only=candidate.body.body_quality == "summary_only",
+        base_url=item["canonical_url"],
+        image_url=lambda url, index: links[index - 1] if 0 < index <= len(links) else url,
+    )
 
 
 def _write_article(run: Run, candidate: Candidate, previous: dict | None, images: ImageDownloader) -> Path:
@@ -179,6 +196,10 @@ def _write_article(run: Run, candidate: Candidate, previous: dict | None, images
         f"- image_count: {item['image_count']}\n- proxy_image_count: {item['proxy_image_count']}\n"
         f"- body_quality: {item['body_quality']}\n\n---\n\n{body.markdown}\n"
     ).replace("\r\n", "\n").replace("\r", "\n")
+    return _write_pending_article(config, item, target, content, old_digest)
+
+
+def _write_pending_article(config: Config, item: dict, target: Path, content: str, old_digest: str | None) -> Path:
     digest = _fingerprint(content.encode("utf-8"))
     item["body_digest"] = digest
     intent = config.profile_dir / "pending" / (item["item_id"] + ".json")
@@ -340,13 +361,81 @@ def _archive_articles(run: Run, state: dict, selected: list, occupied: set[str],
             run.phase("article_failed", code="ARTICLE_WRITE_FAILED", item_id=item_id, message=str(exc))
 
 
+def _archived_images(body: str):
+    for match in _ARCHIVED_IMAGE.finditer(body):
+        group = "angle" if match["angle"] is not None else "bare"
+        if match[group] is not None:
+            yield match.span(group), match[group]
+
+
+def _refresh_article(run: Run, item: dict, body: str, header: str, remote: list, images: ImageDownloader) -> str | None:
+    links = _localize_images(run, item, [url for _, url in remote], images)
+    parts = []
+    cursor = 0
+    for ((start, end), url), link in zip(remote, links):
+        if link != url:
+            parts.extend((body[cursor:start], link))
+            cursor = end
+    if not parts:
+        return None
+    parts.append(body[cursor:])
+    body = "".join(parts)
+    item["proxy_image_count"] = sum("img-proxy" in url.casefold() for _, url in _archived_images(body))
+    check_item(item["item_id"], item)
+    metadata = f"- proxy_image_count: {item['proxy_image_count']}"
+    header, replacements = _PROXY_IMAGE_META.subn(metadata, header, count=1)
+    if not replacements:
+        header = f"{header}\n{metadata}" if header else metadata + "\n"
+    return header + "\n---\n" + body
+
+
+def _refresh_articles(run: Run, state: dict, excluded: set[str], remaining: int | None,
+                      pending: list, images: ImageDownloader) -> None:
+    for previous in sorted_items(state["items"].values()):
+        if remaining == 0:
+            break
+        item_id = previous["item_id"]
+        if item_id in excluded:
+            continue
+        item = previous.copy()
+        relative = item["path"]
+        try:
+            target = article_path(run.config.data_dir, relative)
+            check_local_path(target)
+            if not target.is_file():
+                continue
+            original = target.read_bytes()
+            document = original.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            header, separator, body = document.partition("\n---\n")
+            if not separator:
+                header, body = "", document
+            remote = [(span, url) for span, url in _archived_images(body) if valid_http_url(url)]
+            if not remote:
+                continue
+            if remaining is not None:
+                remaining -= 1
+            if not run.planned:
+                content = _refresh_article(run, item, body, header, remote, images)
+                if content is None:
+                    continue
+                pending.append(_write_pending_article(run.config, item, target, content, _fingerprint(original)))
+                state["items"][item_id] = item
+            run.metrics["images_refreshed"] += 1
+            run.artifact("article", relative)
+        except (OSError, ValueError) as exc:
+            run.errors.append(diagnostic("ARTICLE_WRITE_FAILED", str(exc), item_id=item_id, stage="refresh_images"))
+            run.phase("article_failed", code="ARTICLE_WRITE_FAILED", item_id=item_id, message=str(exc))
+
+
 def _commit_sync(run: Run, state: dict, ledger: Path, pending: list, water: dict, candidates: dict) -> dict:
     config = run.config
-    changed = bool(run.metrics["new"] or run.metrics["updated"] or run.metrics["recovered"])
+    changed = any(run.metrics[key] for key in ("new", "updated", "recovered", "images_refreshed"))
     has_errors = bool(run.errors)
     completed = changed or run.metrics["sources_empty"] or state["items"].keys() & candidates.keys()
     if has_errors and not completed:
         return run.finish("blocked", "NO_USABLE_ITEMS", "订阅结果没有可提交的文章")
+    if not (changed or water or pending):
+        return run.finish("no_change", "NO_CHANGE", "同步预演无变更" if run.planned else "同步完成，归档无变化")
     expected = render_ledger(state["items"])
     render = changed or not ledger.exists()
     if not run.planned and not render and state.get("ledger_managed"):
@@ -373,15 +462,15 @@ def _commit_sync(run: Run, state: dict, ledger: Path, pending: list, water: dict
         return run.finish("partial", "PARTIAL_SUCCESS", "同步有部分失败，详见错误明细")
     if changed:
         return run.finish("ok", "OK", "同步预演完成" if run.planned else "文章归档完成")
-    return run.finish("no_change", "NO_CHANGE", "同步预演无新增" if run.planned else "同步完成，归档无变化")
+    return run.finish("no_change", "NO_CHANGE", "同步预演无变更" if run.planned else "同步完成，归档无变化")
 
 
-def _sync_locked(run: Run, limit: int, opener, transport) -> dict:
+def _sync_locked(run: Run, limit: int, refresh_images: bool, opener, transport) -> dict:
     config = run.config
     state = read_state(config.state_path, config.data_dir)
     run.phase("preflight")
     candidates, water, failures = _gather(run, state, opener, transport)
-    if not water:
+    if not water and (failures or not refresh_images):
         return _all_sources_failed(run, failures)
 
     ledger = _checked_ledger(config)
@@ -390,18 +479,26 @@ def _sync_locked(run: Run, limit: int, opener, transport) -> dict:
     pending, recovered = _pending_records(config, state, run.planned)
     run.metrics["recovered"] = len(recovered)
     selected, occupied = _select_articles(run, state, candidates)
+    selected = selected[:limit or None]
     images = ImageDownloader(config, opener=opener)
-    _archive_articles(run, state, selected[:limit or None], occupied, pending, images)
+    _archive_articles(run, state, selected, occupied, pending, images)
+    if refresh_images:
+        excluded = recovered | {candidate.item["item_id"] for candidate, _ in selected}
+        _refresh_articles(run, state, excluded, limit - len(selected) if limit else None, pending, images)
     return _commit_sync(run, state, ledger, pending, water, candidates)
 
 
 def sync(
-    config: Config, *, limit: int = 0, dry_run: bool = False, opener=None, transport=None,
+    config: Config, *, limit: int = 0, dry_run: bool = False, refresh_images: bool = False,
+    opener=None, transport=None,
     run_id: str = "", started: float | None = None,
 ) -> dict:
     run = Run(config, run_id, time.monotonic() if started is None else started, dry_run)
+    run.metrics["images_refreshed"] = 0
     if type(limit) is not int or limit < 0:
         return run.finish("invalid", "INVALID_LIMIT", "limit 必须是非负整数")
+    if refresh_images and not config.download_images:
+        return run.finish("invalid", "DOWNLOAD_IMAGES_DISABLED", "补图前请先启用 assets.download_images")
     try:
         validate_data_dir(config.data_dir)
         check_local_path(config.profile_dir)
@@ -411,10 +508,10 @@ def sync(
         run.errors.append(diagnostic("INVALID_DATA_DIR", str(exc)))
         return run.finish("invalid", "INVALID_DATA_DIR", "交付目录或 profile 不可用", {"action": "doctor"})
     if dry_run:
-        return _run_sync(run, limit, opener, transport)
+        return _run_sync(run, limit, refresh_images, opener, transport)
     try:
         with _locked(config):
-            return _run_sync(run, limit, opener, transport)
+            return _run_sync(run, limit, refresh_images, opener, transport)
     except LockBusyError as exc:
         run.errors.append(diagnostic("LOCK_BUSY", str(exc)))
         return run.finish("blocked", "LOCK_BUSY", "另一个进程正在写入此目录")
@@ -423,9 +520,9 @@ def sync(
         return run.finish("blocked", "LOCK_ERROR", "无法取得交付目录的写锁")
 
 
-def _run_sync(run: Run, limit: int, opener, transport) -> dict:
+def _run_sync(run: Run, limit: int, refresh_images: bool, opener, transport) -> dict:
     try:
-        result = _sync_locked(run, limit, opener, transport)
+        result = _sync_locked(run, limit, refresh_images, opener, transport)
     except (SafetyError, StateError, ConfigError, OSError, ValueError) as exc:
         run.errors.append(diagnostic("COMMIT_BLOCKED", str(exc)))
         result = run.finish("blocked", "COMMIT_BLOCKED", "同步安全检查或提交失败", {"action": "doctor"})

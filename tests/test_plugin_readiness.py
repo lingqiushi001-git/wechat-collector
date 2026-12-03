@@ -19,7 +19,7 @@ class PluginReadinessTests(unittest.TestCase):
         self.assertLessEqual(required, manifest.keys())
         self.assertLessEqual(manifest.keys(), required | {"repository"})
         self.assertEqual(manifest["name"], "wechat-collector")
-        self.assertEqual(manifest["version"], "0.2.1")
+        self.assertEqual(manifest["version"], "0.2.2")
         self.assertEqual(manifest["logo"], "assets/logo.svg")
         for field in ("displayName", "description"):
             self.assertIsInstance(manifest[field], str)
