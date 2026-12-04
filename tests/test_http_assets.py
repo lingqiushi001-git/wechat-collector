@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
 from functools import partial
@@ -23,9 +24,10 @@ from wechat_collector import cli, rss_source, sync_service
 from wechat_collector.config import FeedConfig, NetworkConfig, load_config
 from wechat_collector.doctor import doctor
 from wechat_collector.image_assets import MAX_IMAGE_BYTES, ImageDownloader
+from wechat_collector.ledger import LEDGER_NAME, render_ledger
 from wechat_collector.rss_source import SourceError, fetch_feed
-from wechat_collector.state import read_state
-from wechat_collector.sync_service import sync
+from wechat_collector.state import make_item_id, read_state
+from wechat_collector.sync_service import import_legacy, sync
 
 EMPTY_FEED = b"<rss><channel /></rss>"
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/f1sAAAAASUVORK5CYII=")
@@ -174,6 +176,76 @@ class ImageTests(unittest.TestCase):
             self.assertEqual((config.data_dir / relative).read_bytes(), PNG + bytes([index]))
             positions.append(markdown.index(f"![图{index}](<../{relative}>)"))
         self.assertEqual(positions, sorted(positions))
+
+    def test_image_retries_are_independent_of_feeds(self):
+        config = self.config("https://example.test")
+        config = replace(config, network=replace(config.network, max_retries=2))
+        image_url = "https://images.test/broken.png"
+        feed = article_feed(f'<img src="{image_url}">')
+        feed_transport = Mock(side_effect=[ConnectionRefusedError(), ConnectionRefusedError(), feed])
+        open_image = Mock(side_effect=ConnectionRefusedError())
+        with patch.object(sync_service, "fetch_feed", partial(fetch_feed, sleep=lambda _: None)):
+            result = sync(config, opener=SimpleNamespace(open=open_image), transport=feed_transport)
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(feed_transport.call_count, 3)
+        self.assertEqual(open_image.call_count, 1)
+        self.assertEqual(result["warnings"][0]["reasons"], {"CONNECTION_ERROR": 1})
+
+    def test_completed_images_are_stored_without_waiting_for_earlier_indexes(self):
+        config = self.config("https://example.test")
+        config = replace(config, assets=replace(config.assets, image_workers=2))
+        urls = [f"https://images.test/{index}" for index in range(1, config.assets.image_workers + 2)]
+        feed = article_feed("".join(f'<img src="{url}">' for url in urls))
+        first_started, release_first, last_started = (threading.Event() for _ in range(3))
+        image_dir = config.data_dir / "assets" / "images" / make_item_id("https://example.test/article")
+
+        def open_image(request, timeout):
+            index = urls.index(request.full_url) + 1
+            if index == 1:
+                first_started.set()
+                release_first.wait(timeout=10)
+            if request.full_url == urls[-1]:
+                last_started.set()
+            return image_response(PNG + bytes([index]))
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(sync, config, opener=SimpleNamespace(open=open_image),
+                                 transport=lambda request, timeout: feed)
+            try:
+                self.assertTrue(first_started.wait(timeout=3))
+                self.assertTrue(last_started.wait(timeout=3))
+                self.assertEqual((image_dir / "2.png").read_bytes(), PNG + b"\x02")
+                self.assertFalse((image_dir / "1.png").exists())
+            finally:
+                release_first.set()
+        self.assertEqual(result.result()["warnings"], [])
+        self.assertEqual((image_dir / "1.png").read_bytes(), PNG + b"\x01")
+        self.assertEqual((image_dir / "3.png").read_bytes(), PNG + b"\x03")
+
+    def test_budget_timeout_is_not_reported_as_connection_error(self):
+        config = self.config("https://example.test")
+        config = replace(config, network=replace(config.network, total_budget_sec=0.2),
+                         assets=replace(config.assets, image_host_failure_limit=1))
+        slow = "https://images.test/slow.png"
+        healthy = "https://images.test/healthy.png"
+        feed = article_feed(f'<img src="{slow}">', older_html=f'<img src="{healthy}">')
+        release = threading.Event()
+        requested = []
+
+        def open_image(request, timeout):
+            requested.append(request.full_url)
+            if request.full_url == slow:
+                release.wait(timeout=5)
+            return image_response()
+
+        try:
+            result = sync(config, opener=SimpleNamespace(open=open_image), transport=lambda request, timeout: feed)
+        finally:
+            release.set()
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(requested, [slow, healthy])
+        warning, = result["warnings"]
+        self.assertEqual(warning["reasons"], {"IMAGE_BUDGET_EXCEEDED": 1})
 
     def test_article_budget_preserves_unfinished_and_unstarted_image_urls(self):
         urls = [f"https://images.test/{index}" for index in range(6)]
@@ -367,7 +439,7 @@ class ImageTests(unittest.TestCase):
         config = self.config("https://example.test")
         url = "https://images.test/img-proxy/legacy"
         feed = article_feed(f'<img src="{url}">')
-        disabled = replace(config, download_images=False)
+        disabled = replace(config, assets=replace(config.assets, download_images=False))
         self.assertEqual(sync(disabled, transport=lambda request, timeout: feed)["status"], "ok")
         before, markdown = self.article(config)
         path = config.data_dir / before["path"]
@@ -401,6 +473,36 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(sync(config, refresh_images=True, opener=opener)["status"], "no_change")
         self.assertEqual(open_image.call_count, 1)
 
+    def test_headerless_legacy_with_bom_keeps_no_bom_and_no_scaffold(self):
+        config = replace(self.config("https://example.test"), feeds={})
+        config.data_dir.mkdir()
+        url = "https://images.test/img-proxy/legacy.png"
+        markdown = f"# 原标题\n\n![](local.png)\n![]({url})\n"
+        article = config.data_dir / "旧正文.md"
+        article.write_bytes(markdown.replace("\n", "\r\n").encode("utf-8-sig"))
+        ledger = render_ledger([{
+            "title": "原标题", "url": "https://example.test/article", "account": "示例", "path": article.name,
+            "published_at": "2026-01-02 08:00", "published_valid": True, "item_id": "example",
+        }])
+        (config.data_dir / LEDGER_NAME).write_text(ledger, encoding="utf-8")
+        self.assertEqual(import_legacy(config)["status"], "ok")
+
+        opener = SimpleNamespace(open=Mock(return_value=image_response()))
+        output = io.StringIO()
+        with patch.dict(os.environ, {"WECHAT_COLLECTOR_ASSETS_DOWNLOAD_IMAGES": "true"}), \
+                patch.object(cli, "sync", side_effect=partial(sync, opener=opener)), redirect_stdout(output):
+            code = cli.main(("--home", str(config.home), "--data-dir", str(config.data_dir), "sync",
+                             "--refresh-images", "--json"))
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertEqual(json.loads(output.getvalue())["metrics"]["images_refreshed"], 1)
+        item, content = self.article(config)
+        relative = f"assets/images/{item['item_id']}/2.png"
+        self.assertNotIn("\ufeff", content)
+        self.assertEqual(content.splitlines()[0], "# 原标题")
+        self.assertEqual(article.read_bytes(), markdown.replace(url, relative).encode("utf-8"))
+        self.assertEqual((config.data_dir / relative).read_bytes(), PNG)
+        self.assertEqual((item["image_count"], item["proxy_image_count"]), (2, 0))
+
     def test_failed_images_keep_their_original_links_and_do_not_block_article(self):
         routes = {
             "/valid": (200, {"Content-Type": "image/png"}, PNG),
@@ -432,7 +534,7 @@ class ImageTests(unittest.TestCase):
             config = self.config(url)
             self.assertEqual(sync(config, dry_run=True)["status"], "ok")
             self.assertFalse(config.data_dir.exists())
-            config = replace(config, download_images=False)
+            config = replace(config, assets=replace(config.assets, download_images=False))
             self.assertEqual(sync(config)["status"], "ok")
             self.assertEqual(requests, ["/rss", "/rss"])
         self.assertFalse((config.data_dir / "assets").exists())

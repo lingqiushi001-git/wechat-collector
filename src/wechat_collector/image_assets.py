@@ -7,7 +7,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
-from .config import check_local_path
+from .config import check_local_path, valid_http_url
 from .lock import atomic_write_bytes, discard_interrupted_writes
 from .rss_source import SourceError, fetch_http
 
@@ -18,7 +18,7 @@ _IMAGE_EXTENSIONS = {
     "svg+xml": ".svg", "apng": ".apng", "heic": ".heic", "heif": ".heif", "jxl": ".jxl",
 }
 _COMMON_SUFFIXES = {*_IMAGE_EXTENSIONS.values(), ".jpeg", ".tif"}
-_CONNECTION_FAILURES = {"CONNECTION_ERROR", "REQUEST_TIMEOUT", "SOURCE_BUDGET_EXCEEDED"}
+_CONNECTION_FAILURES = {"CONNECTION_ERROR", "REQUEST_TIMEOUT"}
 
 
 def _origin(url: str) -> str:
@@ -59,22 +59,23 @@ def _read_image(response, original_url):
     return extension, payload
 
 
-def _download_image(url, network, deadline, opener):
+def _download_image(url, network, deadline, opener, max_retries):
     try:
         if urlsplit(url).username is not None:
             raise SourceError("source_error", "INVALID_IMAGE_URL", "图片地址不得包含用户凭据")
         image = fetch_http(
             url, network, accept="image/*", read_response=lambda response: _read_image(response, url),
-            opener=opener, deadline=deadline,
+            opener=opener, deadline=deadline, max_retries=max_retries,
         )
         return time.monotonic(), image, None
     except SourceError as exc:
-        return time.monotonic(), None, exc.code
+        reason = "IMAGE_BUDGET_EXCEEDED" if exc.code == "SOURCE_BUDGET_EXCEEDED" else exc.code
+        return time.monotonic(), None, reason
     except (OSError, ValueError):
         return time.monotonic(), None, "IMAGE_WRITE_FAILED"
 
 
-def _store_image(config, item, index, image):
+def _store_image(config, item, index, image, *, image_count):
     extension, payload = image
     directory = PurePosixPath("assets", "images", item["item_id"])
     while True:
@@ -89,11 +90,11 @@ def _store_image(config, item, index, image):
             break
         if not target.is_file():
             raise ValueError("图片路径不是普通文件")
-        # Keep paths used by the previous article valid even if updating it is interrupted.
+        # Keep old paths valid and reserve the other positions in the current article.
         with target.open("rb") as handle:
             if handle.read(len(payload) + 1) == payload:
                 break
-        index += 1
+        index = max(index + 1, image_count + 1)
     return posixpath.relpath(relative.as_posix(), start=PurePosixPath(item["path"]).parent.as_posix())
 
 
@@ -110,72 +111,67 @@ class ImageDownloader:
         self.run_deadline = time.monotonic() + run_budget_sec
         self.max_workers = config.assets.image_workers
         self.failure_limit = config.assets.image_host_failure_limit
+        self.image_max_retries = config.assets.image_max_retries
         self.origin_failures = Counter()
 
-    def _downloads(self, urls):
+    def localize(self, item, urls):
+        links = list(urls)
+        downloads = [(index, url) for index, url in enumerate(links) if valid_http_url(url)]
+        if not downloads:
+            return links, {}
+
         started = time.monotonic()
         deadline = min(started + self.budget_sec, self.run_deadline)
         if started >= deadline:
-            for _ in urls:
-                yield None, "IMAGE_BUDGET_EXCEEDED"
-            return
+            return links, {"IMAGE_BUDGET_EXCEEDED": len(downloads)}
+
+        failures = Counter()
         pending = {}
-        ready = {}
+        next_index = 0
         pool = ThreadPoolExecutor(max_workers=self.max_workers)
         try:
-            for index in range(len(urls)):
-                while index not in ready:
-                    completed = [
-                        (future.result(), i, origin) for i, (origin, future) in pending.items() if future.done()
-                    ]
-                    completed.sort(key=lambda entry: entry[0][0])
-                    for (finished_at, image, reason), i, origin in completed:
-                        del pending[i]
-                        if finished_at >= deadline:
-                            ready[i] = (None, "IMAGE_BUDGET_EXCEEDED")
-                        else:
-                            ready[i] = (image, reason)
-                            if self.origin_failures[origin] < self.failure_limit:
-                                if reason in _CONNECTION_FAILURES:
-                                    self.origin_failures[origin] += 1
-                                else:
-                                    self.origin_failures.pop(origin, None)
-                    if index in ready:
-                        break
-                    if time.monotonic() >= deadline:
-                        for i in range(index, len(urls)):
-                            yield ready.pop(i, (None, "IMAGE_BUDGET_EXCEEDED"))
-                        return
+            while pending or next_index < len(downloads):
+                while (len(pending) < self.max_workers and next_index < len(downloads)
+                       and time.monotonic() < deadline):
+                    index, url = downloads[next_index]
+                    next_index += 1
+                    origin = _origin(url)
+                    if self.origin_failures[origin] >= self.failure_limit:
+                        failures["IMAGE_HOST_CIRCUIT_OPEN"] += 1
+                        continue
+                    future = pool.submit(_download_image, url, self.config.network, deadline, self.opener,
+                                         self.image_max_retries)
+                    pending[future] = (index, origin)
 
-                    active = Counter(origin for origin, _ in pending.values())
-                    # Bound the number of payloads waiting to be written in original index order.
-                    for i in range(index, min(index + self.max_workers, len(urls))):
-                        if i in pending or i in ready:
-                            continue
-                        origin = _origin(urls[i])
-                        if self.origin_failures[origin] >= self.failure_limit:
-                            ready[i] = (None, "IMAGE_HOST_CIRCUIT_OPEN")
-                        elif len(pending) < self.max_workers and active[origin] < self.max_workers:
-                            future = pool.submit(_download_image, urls[i], self.config.network, deadline, self.opener)
-                            pending[i] = (origin, future)
-                            active[origin] += 1
-                    if index not in ready:
-                        wait([future for _, future in pending.values()],
-                             timeout=max(0, deadline - time.monotonic()), return_when=FIRST_COMPLETED)
-                yield ready.pop(index)
+                if not pending:
+                    break
+                done, _ = wait(pending, timeout=max(0, deadline - time.monotonic()), return_when=FIRST_COMPLETED)
+                if not done:
+                    break
+                completed = sorted(
+                    ((future.result(), pending.pop(future)) for future in done), key=lambda entry: entry[0][0],
+                )
+                for (finished_at, image, reason), (index, origin) in completed:
+                    if finished_at >= deadline or reason == "IMAGE_BUDGET_EXCEEDED":
+                        failures["IMAGE_BUDGET_EXCEEDED"] += 1
+                        continue
+                    if self.origin_failures[origin] < self.failure_limit:
+                        if reason in _CONNECTION_FAILURES:
+                            self.origin_failures[origin] += 1
+                        else:
+                            self.origin_failures.pop(origin, None)
+                    if image is not None:
+                        try:
+                            links[index] = _store_image(self.config, item, index + 1, image, image_count=len(links))
+                        except (OSError, ValueError):
+                            reason = "IMAGE_WRITE_FAILED"
+                    if reason:
+                        failures[reason] += 1
         finally:
             # Running requests are bounded by the same deadline and cannot write files or update the circuit.
             pool.shutdown(wait=False, cancel_futures=True)
 
-    def localize(self, item, urls):
-        links = list(urls)
-        failures = Counter()
-        for index, (image, reason) in enumerate(self._downloads(urls), start=1):
-            if image is not None:
-                try:
-                    links[index - 1] = _store_image(self.config, item, index, image)
-                except (OSError, ValueError):
-                    reason = "IMAGE_WRITE_FAILED"
-            if reason:
-                failures[reason] += 1
+        unfinished = len(pending) + len(downloads) - next_index
+        if unfinished:
+            failures["IMAGE_BUDGET_EXCEEDED"] += unfinished
         return links, dict(failures)

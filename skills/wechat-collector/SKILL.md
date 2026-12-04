@@ -39,7 +39,7 @@ python -m wechat_collector doctor --json
 - `wechat-collector report --json` 查看归档状态和订阅进度。
 - `wechat-collector rebuild-ledger --json` 从已有的 `state.json` 离线重建台账。运行前说明现有台账会按已提交状态重新生成，并按用户授权执行。
 
-用户需要把图片和正文一起归档时，按[图片本地化配置说明](../../README.md#图片本地化配置说明)启用 `assets.download_images`。用 `doctor --json` 查看 `metrics.download_images`。同步结果出现 `IMAGE_DOWNLOAD_FALLBACK` 时，报告保留原链接的图片数量和原因。归档目录有 OneDrive 占位文件时，先等待本机下载完成再重试，详见[常见问题与排障](../../README.md#常见问题与排障)。
+用户需要把图片和正文一起归档时，按图片本地化配置说明启用 `assets.download_images`。用 `doctor --json` 查看 `metrics.assets` 中生效的图片配置，`metrics.download_images` 仍可查看开关。同步结果出现 `IMAGE_DOWNLOAD_FALLBACK` 时，报告保留原链接的图片数量和原因。归档目录有 OneDrive 占位文件时，先等待本机下载完成再重试。[图片本地化配置说明](../../README.md#图片本地化配置说明) · [常见问题与排障](../../README.md#常见问题与排障)
 
 出现 `WINDOW_GAP_SUSPECTED` 时，报告新旧窗口日期，供用户核对覆盖范围。
 
@@ -52,8 +52,9 @@ python -m wechat_collector doctor --json
 | `assets.image_budget_sec` | 单篇 60 秒，范围 1–600 秒 |
 | `assets.image_run_budget_sec` | 单次同步共用 300 秒，范围 1–3600 秒 |
 | `assets.image_host_failure_limit` | 2 次，整数，范围 1–10 |
+| `assets.image_max_retries` | 0 次，整数，范围 0–10 |
 
-各项可通过 `WECHAT_COLLECTOR_ASSETS_*` 环境变量覆盖，例如 `WECHAT_COLLECTOR_ASSETS_IMAGE_WORKERS`。同一来源可以用满配置的并发数。熔断按来源（origin，即协议、主机和端口）计数，触发后跳过该来源在本次同步的新请求。运行预算用尽后，后续文章直接保留原图链接。
+各项可通过 `WECHAT_COLLECTOR_ASSETS_*` 环境变量覆盖，例如 `WECHAT_COLLECTOR_ASSETS_IMAGE_MAX_RETRIES`。图片默认失败后直接保留原链接，重试配置独立于订阅。图片文件名按正文出现位置从 1 开始编号，下载失败的位置留空号。正文升级遇到同名但内容不同的图片时，会另存以保留旧版引用。同一来源可以用满配置的并发数。熔断按来源（origin，即协议、主机和端口）计数，触发后跳过该来源在本次同步的新请求。运行预算用尽后，后续文章直接保留原图链接。
 
 补图前启用 `assets.download_images`，否则返回退出码 50 和 `DOWNLOAD_IMAGES_DISABLED`。运行 `wechat-collector sync --refresh-images --limit 20 --dry-run --json`，查看 `artifacts` 与 `metrics.images_refreshed`。预演不写入文件或请求图片。用户确认后，以相同参数去掉 `--dry-run` 运行。新归档和正文升级优先占用额度，余量用于本地存量文章，旧文章即使已离开订阅窗口也可补图。正式执行时报告实际补图的文章数，文件名、路径和正文质量保持不变。
 

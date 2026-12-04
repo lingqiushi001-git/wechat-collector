@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import platform
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 from .config import Config, check_local_path, is_placeholder, validate_data_dir
@@ -41,6 +42,7 @@ def doctor(config: Config) -> tuple[dict, list, list]:
         "sources_total": len(config.feeds),
         "sources_enabled": sum(feed.enabled for feed in config.feeds.values()),
         "download_images": config.download_images,
+        "assets": asdict(config.assets),
         "lock_idle": None,
     }
     if sys.version_info < (3, 9):

@@ -16,7 +16,7 @@ from wechat_collector import cli
 from wechat_collector.config import load_config
 from wechat_collector.ledger import LEDGER_NAME, parse_legacy_ledger
 from wechat_collector.state import read_state
-from wechat_collector.sync_service import sync
+from wechat_collector.sync_service import import_legacy, sync
 
 ROOT = Path(__file__).resolve().parents[1]
 LEGACY = ROOT.parent / "交付物"
@@ -46,6 +46,31 @@ def write_sample_archive(directory: Path, account: str) -> None:
 
 
 class LegacyTests(unittest.TestCase):
+    def test_import_ignores_images_inside_fences_and_inline_code(self):
+        with tempfile.TemporaryDirectory() as name, patch.dict(os.environ, {}, clear=True):
+            root = Path(name)
+            data_dir = root / "归档"
+            data_dir.mkdir()
+            (data_dir / LEDGER_NAME).write_text(
+                LEDGER_HEADER + "| 1 | 示例 | https://example.test/article | 示例 | 2026-11-29 09:00 | 正文.md |\n",
+                encoding="utf-8",
+            )
+            code_image = "![](https://example.test/img-proxy/code.png)"
+            (data_dir / "正文.md").write_text(
+                "# 示例\n- image_count: 1\n- proxy_image_count: 1\n\n---\n\n"
+                f"未闭合的反引号 `\n\n```md\n`\n{code_image}\n```~\n{code_image}\n````\n\n"
+                f"~~~md\n{code_image}\n~~~\n\n"
+                f"行内示例 ``{code_image} ` ``。\n\n"
+                "![图](<https://example.test/img-proxy/real.png>)\n",
+                encoding="utf-8",
+            )
+            config = load_config(home=root / "home", data_dir=data_dir, settings={})
+            result = import_legacy(config)
+            self.assertEqual(result["status"], "ok", result)
+            self.assertEqual((result["metrics"]["image_count"], result["metrics"]["proxy_image_count"]), (1, 1))
+            item, = read_state(config.state_path, config.data_dir)["items"].values()
+            self.assertEqual((item["image_count"], item["proxy_image_count"]), (1, 1))
+
     def test_archive_roundtrip_is_read_only_and_idempotent(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as name, patch.dict(os.environ, {}, clear=True):
             root = Path(name)

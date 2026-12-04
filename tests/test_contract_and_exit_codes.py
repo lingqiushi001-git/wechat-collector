@@ -6,11 +6,12 @@ import json
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from wechat_collector import cli
-from wechat_collector.config import ConfigError, default_home_dir, load_config, parse_simple_yaml
+from wechat_collector.config import AssetsConfig, ConfigError, default_home_dir, load_config, parse_simple_yaml
 from wechat_collector.contract import EXIT_STATUSES, REQUIRED_FIELDS, STATUSES, build_envelope, validate_envelope
 from wechat_collector.ledger import LEDGER_NAME
 from wechat_collector.sync_service import sync
@@ -79,8 +80,8 @@ class ContractTests(unittest.TestCase):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.assertEqual(cli.main(["--version"]), 0)
-        self.assertEqual(output.getvalue(), "wechat-collector 0.2.2\n")
-        self.assertEqual(self.invoke("--version", "--json")[1]["metrics"]["version"], "0.2.2")
+        self.assertEqual(output.getvalue(), "wechat-collector 0.2.3\n")
+        self.assertEqual(self.invoke("--version", "--json")[1]["metrics"]["version"], "0.2.3")
 
     def test_unexpected_exception_still_emits_one_envelope(self):
         with patch.object(cli, "load_config", side_effect=RuntimeError("读写失败 /Users/example/private")):
@@ -97,7 +98,9 @@ class ContractTests(unittest.TestCase):
 
     def test_image_workers_config_is_bounded(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(load_config(home=home, settings={}).assets.image_workers, 4)
+            defaults = load_config(home=home, settings={}).assets
+            self.assertEqual(defaults.image_workers, 4)
+            self.assertEqual(defaults.image_max_retries, 0)
             for value in (0, 9, 1.0, "1.5", True):
                 with self.subTest(value=value), self.assertRaisesRegex(ConfigError, "assets.image_workers"):
                     load_config(home=home, settings={"assets": {"image_workers": value}})
@@ -113,22 +116,33 @@ class ContractTests(unittest.TestCase):
                 "WECHAT_COLLECTOR_ASSETS_IMAGE_BUDGET_SEC": "1.5",
                 "WECHAT_COLLECTOR_ASSETS_IMAGE_RUN_BUDGET_SEC": "3600",
                 "WECHAT_COLLECTOR_ASSETS_IMAGE_HOST_FAILURE_LIMIT": "10",
+                "WECHAT_COLLECTOR_ASSETS_IMAGE_MAX_RETRIES": "0",
             }):
-                config = load_config(home=home, settings={"assets": {"image_workers": 2}})
+                config = load_config(home=home, settings={"assets": {"image_workers": 2, "image_max_retries": 10}})
                 self.assertEqual(config.assets.image_workers, 6)
                 self.assertEqual(config.assets.image_budget_sec, 1.5)
                 self.assertEqual(config.assets.image_run_budget_sec, 3600.0)
                 self.assertEqual(config.assets.image_host_failure_limit, 10)
+                self.assertEqual(config.assets.image_max_retries, 0)
                 self.assertIs(config.download_images, True)
                 self.assertIs(config.assets.download_images, True)
             for key, values in {
                 "image_budget_sec": (0.5, 601, "nan", True),
                 "image_run_budget_sec": (0, 3601, "inf", False),
                 "image_host_failure_limit": (0, 11, 2.5, False),
+                "image_max_retries": (-1, 11, 1.0, "1.5", True),
             }.items():
                 for value in values:
                     with self.subTest(key=key, value=value), self.assertRaisesRegex(ConfigError, "assets." + key):
                         load_config(home=home, settings={"assets": {key: value}})
+            config = load_config(home=home, settings={"assets": {"image_max_retries": 10}})
+            self.assertEqual(config.assets.image_max_retries, 10)
+
+    def test_config_assets_is_single_source_of_truth(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {}, clear=True):
+            config = load_config(home=home, settings={})
+            self.assertIs(config.download_images, False)
+            self.assertIs(replace(config, assets=AssetsConfig(download_images=True)).download_images, True)
 
     def test_doctor_on_fresh_profile_does_not_warn_about_missing_data_dir(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True):
@@ -137,6 +151,10 @@ class ContractTests(unittest.TestCase):
             code, result = self.invoke("--home", str(config.home), "--profile", "fresh", "doctor", "--json")
             self.assertEqual(code, 0, result)
             self.assertNotIn("DATA_SCAN_FAILED", {warning["code"] for warning in result["warnings"]})
+            self.assertEqual(result["metrics"]["assets"], {
+                "download_images": False, "image_workers": 4, "image_budget_sec": 60.0,
+                "image_run_budget_sec": 300.0, "image_host_failure_limit": 2, "image_max_retries": 0,
+            })
             self.assertFalse(config.data_dir.exists())
 
     def test_init_saves_directory_once_and_preserves_existing_settings(self):

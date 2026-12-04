@@ -52,6 +52,7 @@ wechat-collector report --json
 | `assets.image_budget_sec` | `WECHAT_COLLECTOR_ASSETS_IMAGE_BUDGET_SEC` | 60 秒，范围 1–600 秒 |
 | `assets.image_run_budget_sec` | `WECHAT_COLLECTOR_ASSETS_IMAGE_RUN_BUDGET_SEC` | 300 秒，范围 1–3600 秒 |
 | `assets.image_host_failure_limit` | `WECHAT_COLLECTOR_ASSETS_IMAGE_HOST_FAILURE_LIMIT` | 2 次，整数，范围 1–10 |
+| `assets.image_max_retries` | `WECHAT_COLLECTOR_ASSETS_IMAGE_MAX_RETRIES` | 0 次，整数，范围 0–10 |
 | `feeds` | `WECHAT_COLLECTOR_FEEDS` | `{}` |
 
 `WECHAT_COLLECTOR_HOME` 和 `WECHAT_COLLECTOR_PROFILE` 可设置本机配置根和当前 profile。`feeds` 环境变量采用 JSON 对象，键为订阅名称，值为含 `url` 和 `enabled` 的对象。代理模式可选 `direct`、`system` 和 `custom`。请将含认证参数的订阅 URL 保存在本机私有配置中。
@@ -70,7 +71,7 @@ wechat-collector report --json
 }
 ```
 
-同步会将图片保存为 `assets/images/<文章标识>/<序号>.<扩展名>`，正文用相对路径引用。图片与订阅共用代理、超时和网络策略，单张上限为 10 MB，仅接受图片媒体类型或常见图片扩展名。`doctor --json` 的 `metrics.download_images` 显示当前设置。
+同步会将图片保存为 `assets/images/<文章标识>/<序号>.<扩展名>`，正文用相对路径引用。图片文件名按正文出现位置从 1 开始编号，下载失败的位置留空号。正文升级遇到同名但内容不同的图片时，会另存以保留旧版引用。图片与订阅共用代理、超时和网络策略，单张上限为 10 MB，仅接受图片媒体类型或常见图片扩展名。图片重试由 `assets.image_max_retries` 独立控制，默认失败后直接保留原链接。`doctor --json` 在 `metrics.assets` 中显示生效的图片配置，并继续输出 `metrics.download_images`。
 
 默认使用 4 路图片并发，同一来源也可以用满 4 路。单篇文章最多等待 60 秒，单次同步的图片下载共用 300 秒预算。运行预算耗尽后，后续文章直接保留原图链接。熔断按来源（origin，即协议、主机和端口）计数。连续达到配置的连接失败次数后，本次同步跳过该来源的新请求。同一主机的不同端口独立计数。
 

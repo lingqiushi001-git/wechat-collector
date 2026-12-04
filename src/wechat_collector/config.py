@@ -5,7 +5,7 @@ import math
 import os
 import re
 import stat
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote_plus, urlsplit
@@ -213,6 +213,7 @@ class AssetsConfig:
     image_budget_sec: float = 60.0
     image_run_budget_sec: float = 300.0
     image_host_failure_limit: int = 2
+    image_max_retries: int = 0
 
 
 @dataclass(frozen=True)
@@ -222,14 +223,12 @@ class Config:
     data_dir: Path
     timezone: str
     network: NetworkConfig
-    download_images: bool
     feeds: dict[str, FeedConfig]
     assets: AssetsConfig = AssetsConfig()
 
-    def __post_init__(self):
-        # Keep existing constructors and dataclasses.replace(download_images=...) working.
-        if self.assets.download_images != self.download_images:
-            object.__setattr__(self, "assets", replace(self.assets, download_images=self.download_images))
+    @property
+    def download_images(self) -> bool:
+        return self.assets.download_images
 
     @property
     def profile_dir(self) -> Path:
@@ -272,11 +271,11 @@ def _seconds(value, field: str) -> float:
     return result
 
 
-def _bounded_integer(value, field: str, maximum: int) -> int:
+def _bounded_integer(value, field: str, maximum: int, *, minimum: int = 1) -> int:
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,2}", value):
         value = int(value)
-    if type(value) is not int or not 1 <= value <= maximum:
-        raise ConfigError(f"{field} 必须是 1 至 {maximum} 的整数")
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ConfigError(f"{field} 必须是 {minimum} 至 {maximum} 的整数")
     return value
 
 
@@ -368,8 +367,9 @@ def load_config(*, home=None, profile=None, data_dir=None, settings=None) -> Con
         image_budget_sec=_bounded_seconds(asset("image_budget_sec"), "assets.image_budget_sec", 600),
         image_run_budget_sec=_bounded_seconds(asset("image_run_budget_sec"), "assets.image_run_budget_sec", 3600),
         image_host_failure_limit=_bounded_integer(asset("image_host_failure_limit"), "assets.image_host_failure_limit", 10),
+        image_max_retries=_bounded_integer(asset("image_max_retries"), "assets.image_max_retries", minimum=0, maximum=10),
     )
-    return Config(home, profile, target, zone, net, image_options.download_images, feeds, image_options)
+    return Config(home, profile, target, zone, net, feeds, image_options)
 
 
 def validate_data_dir(path: Path) -> None:

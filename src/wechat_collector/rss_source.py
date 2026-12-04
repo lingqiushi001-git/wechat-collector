@@ -325,6 +325,7 @@ def _open_with_deadline(open_request, request: Request, timeout: float, read_res
 def fetch_http(
     url: str, network: NetworkConfig, *, accept: str, read_response,
     opener=None, transport=None, clock=time.monotonic, sleep=time.sleep, deadline=None,
+    max_retries: int | None = None,
 ):
     if not valid_http_url(url):
         raise SourceError("source_error", "INVALID_URL", "请求地址必须是有效的 HTTP(S) URL")
@@ -336,11 +337,12 @@ def fetch_http(
     }
     request_deadline = clock() + network.total_budget_sec
     deadline = request_deadline if deadline is None else min(request_deadline, deadline)
-    last_error = SourceError("source_error", "SOURCE_BUDGET_EXCEEDED", "订阅源用尽请求时间预算")
-    for attempt in range(network.max_retries + 1):
+    max_retries = network.max_retries if max_retries is None else max_retries
+    budget_error = SourceError("source_error", "SOURCE_BUDGET_EXCEEDED", "请求用尽时间预算")
+    for attempt in range(max_retries + 1):
         remaining = deadline - clock()
         if remaining <= 0:
-            break
+            raise budget_error
         timeout = min(network.timeout_sec, remaining, threading.TIMEOUT_MAX - 1)
         request = Request(url, headers=headers)
         try:
@@ -349,25 +351,27 @@ def fetch_http(
             else:
                 payload = transport(request, timeout=timeout)
             if clock() >= deadline:
-                raise last_error
+                raise budget_error
             return payload
         except HTTPError as exc:
             last_error, retry = _http_error(exc)
             exc.close()
         except (OSError, http.client.HTTPException) as exc:
+            if clock() >= deadline:
+                raise budget_error from exc
             retry = _retryable_connection(exc)
             last_error = SourceError("source_error", "CONNECTION_ERROR", "订阅源连接失败：" + str(exc))
 
-        if not retry or attempt == network.max_retries:
-            break
+        if not retry or attempt == max_retries:
+            raise last_error
         wait = last_error.retry_after_seconds
         if wait is None:
             wait = min(0.5 * (2 ** attempt), 4.0)
         if wait >= deadline - clock():
-            break
+            raise last_error
         if wait:
             sleep(wait)
-    raise last_error
+    raise budget_error
 
 
 def fetch_feed(

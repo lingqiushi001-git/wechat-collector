@@ -7,6 +7,7 @@ from pathlib import Path
 from .config import check_local_path, valid_http_url
 from .contract import diagnostic
 from .lock import atomic_write_text
+from .markdown_images import archived_images
 from .state import (
     article_path, canonicalize_url, make_item_hash, make_item_id, portable_path_key,
     sorted_items, valid_stamp,
@@ -15,7 +16,6 @@ from .state import (
 LEDGER_NAME = "公众号收藏记录.md"
 HEADERS = ("序号", "标题", "链接", "公众号", "发布时间", "文档路径")
 _SPLIT_CELLS = re.compile(r"\\([\\|])|(?P<separator>\|)")
-_IMAGE = re.compile(r"!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^\s)]+))")
 _IMAGE_META = re.compile(r"^\s*(?:-\s*)?(image_count|proxy_image_count)\s*[:：]\s*(.*?)\s*$")
 
 
@@ -89,7 +89,7 @@ def _body_details(path: Path, canonical_url: str) -> tuple[int, int, int]:
         for label in ("- 原文链接：", "- 原文链接:"):
             if line.startswith(label) and canonicalize_url(line[len(label):].strip()) != canonical_url:
                 raise ValueError("正文原文链接与台账不一致")
-    images = [match[1] or match[2] for match in _IMAGE.finditer(body)]
+    images = [url for _, url in archived_images(body)]
     count = len(images)
     proxy_count = sum("img-proxy" in url.casefold() for url in images)
     for key, actual in (("image_count", count), ("proxy_image_count", proxy_count)):

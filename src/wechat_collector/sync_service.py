@@ -15,6 +15,7 @@ from .converter import ConversionResult, convert_html
 from .image_assets import ImageDownloader
 from .ledger import LEDGER_NAME, parse_legacy_ledger, render_ledger, write_ledger
 from .lock import LockBusyError, atomic_write_text, data_lock, discard_interrupted_writes
+from .markdown_images import archived_images
 from .rss_source import SourceError, fetch_feed
 from .state import (
     StateError, allocate_filename, article_path, canonicalize_url, check_item, data_identity,
@@ -23,16 +24,6 @@ from .state import (
 
 ARTICLES = "文章类"
 _QUALITY = {"empty": 0, "summary_only": 1, "full": 2}
-# Match inline Markdown images in collector and legacy archives, skipping code examples.
-_ARCHIVED_IMAGE = re.compile(
-    r"^[ \t]{0,3}(?P<fence>\x60{3,}|~{3,})[^\n]*\n[\s\S]*?"
-    r"(?:^[ \t]{0,3}(?P=fence)[\x60~]*[ \t]*(?=\n|$)|\Z)"
-    r"|(?P<ticks>\x60+)(?!\x60)[\s\S]*?(?<!\x60)(?P=ticks)(?!\x60)"
-    r"|(?<!\\)!\[(?:\\[^\n]|[^\]\\\n])*\]\([ \t]*"
-    r"(?:<(?P<angle>[^<>\n]+)>|(?P<bare>(?:[^\s<>()\\]|\([^()\s]*\))+))"
-    r"""(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)""",
-    re.MULTILINE,
-)
 _PROXY_IMAGE_META = re.compile(r"^[ \t]*(?:-[ \t]*)?proxy_image_count[ \t]*[:：][^\n]*$", re.MULTILINE)
 
 
@@ -361,18 +352,12 @@ def _archive_articles(run: Run, state: dict, selected: list, occupied: set[str],
             run.phase("article_failed", code="ARTICLE_WRITE_FAILED", item_id=item_id, message=str(exc))
 
 
-def _archived_images(body: str):
-    for match in _ARCHIVED_IMAGE.finditer(body):
-        group = "angle" if match["angle"] is not None else "bare"
-        if match[group] is not None:
-            yield match.span(group), match[group]
-
-
-def _refresh_article(run: Run, item: dict, body: str, header: str, remote: list, images: ImageDownloader) -> str | None:
-    links = _localize_images(run, item, [url for _, url in remote], images)
+def _refresh_article(run: Run, item: dict, body: str, header: str, archived: list,
+                     images: ImageDownloader, *, has_header: bool) -> str | None:
+    links = _localize_images(run, item, [url for _, url in archived], images)
     parts = []
     cursor = 0
-    for ((start, end), url), link in zip(remote, links):
+    for ((start, end), url), link in zip(archived, links):
         if link != url:
             parts.extend((body[cursor:start], link))
             cursor = end
@@ -380,12 +365,15 @@ def _refresh_article(run: Run, item: dict, body: str, header: str, remote: list,
         return None
     parts.append(body[cursor:])
     body = "".join(parts)
-    item["proxy_image_count"] = sum("img-proxy" in url.casefold() for _, url in _archived_images(body))
+    item["proxy_image_count"] = sum("img-proxy" in url.casefold() for url in links)
     check_item(item["item_id"], item)
+    if not has_header:
+        return body
     metadata = f"- proxy_image_count: {item['proxy_image_count']}"
     header, replacements = _PROXY_IMAGE_META.subn(metadata, header, count=1)
     if not replacements:
-        header = f"{header}\n{metadata}" if header else metadata + "\n"
+        content = header.rstrip("\n")
+        header = "\n".join(filter(None, (content, metadata))) + header[len(content):]
     return header + "\n---\n" + body
 
 
@@ -405,17 +393,17 @@ def _refresh_articles(run: Run, state: dict, excluded: set[str], remaining: int 
             if not target.is_file():
                 continue
             original = target.read_bytes()
-            document = original.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            document = original.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
             header, separator, body = document.partition("\n---\n")
             if not separator:
                 header, body = "", document
-            remote = [(span, url) for span, url in _archived_images(body) if valid_http_url(url)]
-            if not remote:
+            archived = list(archived_images(body))
+            if not any(valid_http_url(url) for _, url in archived):
                 continue
             if remaining is not None:
                 remaining -= 1
             if not run.planned:
-                content = _refresh_article(run, item, body, header, remote, images)
+                content = _refresh_article(run, item, body, header, archived, images, has_header=bool(separator))
                 if content is None:
                     continue
                 pending.append(_write_pending_article(run.config, item, target, content, _fingerprint(original)))
